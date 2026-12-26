@@ -170,6 +170,59 @@ function gateway(n, now) {
 let order = 0,
   view = 'network',
   problems = false;
+function terminalButton(h, id, index, label = '') {
+  const offline = !(h.ms > 0);
+  const title = offline
+    ? '等待 SSH 恢复后再连接'
+    : h.ssh
+      ? '打开 SSH · ' + h.ssh
+      : '请先在配置中填写 SSH 用户名';
+  return (
+    '<button class="terminal" ' +
+    (offline ? 'disabled ' : '') +
+    'data-terminal="' +
+    id +
+    '" data-host="' +
+    index +
+    '" data-target="' +
+    id +
+    '-' +
+    h.ip +
+    '" title="' +
+    esc(title) +
+    '" aria-label="SSH 登录 ' +
+    h.ip +
+    '"><svg viewBox="0 0 20 20"><rect x="1" y="3" width="18" height="14" rx="2"/><path d="m5 7 3 3-3 3m5 0h4"/></svg>' +
+    label +
+    '</button>'
+  );
+}
+
+const launching = new Set();
+async function openTerminal(b) {
+  const id = Number(b.dataset.terminal),
+    host = Number(b.dataset.host),
+    target = b.dataset.target;
+  const h = latest.nodes[id]?.hosts[host];
+  if (!h || target !== id + '-' + h.ip) return toast('服务器清单已变更，请刷新后重试');
+  if (!h.ssh)
+    return explain(
+      '还未配置 SSH',
+      '打开「管理本机配置」，按 IP、别名、SSH 用户名的顺序填写这一行，再保存。',
+    );
+  if (launching.has(target)) return;
+  launching.add(target);
+  b.disabled = true;
+  try {
+    await act('ssh', { id, host, resume: $('resumeSSH').checked });
+  } finally {
+    setTimeout(() => {
+      launching.delete(target);
+      b.disabled = false;
+    }, 750);
+  }
+}
+
 function serverList(nodes) {
   const q = $('find').value.trim().toLowerCase();
   const env = $('environment');
@@ -242,15 +295,8 @@ function serverList(nodes) {
             '</span>' +
             icon('copy') +
             '</button>') +
-        '<button class="terminal" data-terminal="' +
-        h.id +
-        '" data-host="' +
-        h.index +
-        '" title="' +
-        (h.ssh ? '打开 SSH · ' + esc(h.ssh) : '请先在配置中填写 SSH 用户名') +
-        '" aria-label="SSH 登录 ' +
-        h.ip +
-        '"><svg viewBox="0 0 20 20"><rect x="1" y="3" width="18" height="14" rx="2"/><path d="m5 7 3 3-3 3m5 0h4"/></svg></button></div>' +
+        terminalButton(h, h.id, h.index) +
+        '</div>' +
         '<div class="latency" title="从建立连接到收到 SSH 标识，含代理耗时。当前满刻度 ' +
         limit +
         ' ms">' +
@@ -380,15 +426,18 @@ function setProblems(value) {
 $('problems').onclick = () => setProblems(!problems);
 document.addEventListener('keydown', (e) => {
   if (
-    view === 'network' &&
+    (view === 'network' || idleView) &&
     e.key === '/' &&
     !$('otp').open &&
+    !$('notice').open &&
     !e.ctrlKey &&
     !e.metaKey &&
     e.target.tagName !== 'INPUT'
   ) {
     e.preventDefault();
-    $('find').focus();
+    const field = $(idleView ? 'poolFind' : 'find');
+    field.focus();
+    field.select();
   }
 });
 $('sort').onclick = () => {
@@ -418,16 +467,7 @@ $('servers').onclick = (e) => {
     $('find').focus();
     return;
   }
-  if (b.hasAttribute('data-terminal')) {
-    const id = Number(b.dataset.terminal),
-      host = Number(b.dataset.host);
-    if (!latest.nodes[id].hosts[host].ssh)
-      return explain(
-        '还未配置 SSH',
-        '打开「管理本机配置」，按 IP、别名、SSH 用户名的顺序填写这一行，再保存。',
-      );
-    return act('ssh', { id, host, resume: $('resumeSSH').checked });
-  }
+  if (b.hasAttribute('data-terminal')) return openTerminal(b);
   copy(b.dataset.ip || b.dataset.alias);
 };
 $('eventFilter').onchange = () => {
@@ -636,6 +676,8 @@ function resources(r) {
   );
 }
 function deviceRow(r) {
+  const node = latest.nodes[r.id];
+  const index = node.hosts.findIndex((h) => h.ip === r.ip);
   const color =
     r.pending || r.error
       ? 'neutral'
@@ -685,6 +727,11 @@ function deviceRow(r) {
     r.ip +
     icon('copy') +
     '</button>' +
+    '<span class="poolAlias" title="' +
+    esc(r.alias) +
+    '">' +
+    esc(r.alias === r.ip ? '' : r.alias) +
+    '</span>' +
     '<span class="tag ' +
     color +
     '">' +
@@ -696,7 +743,9 @@ function deviceRow(r) {
     (!r.pending && r.cards ? r.free + ' / 8' : '—') +
     '</span><time>' +
     info +
-    '</time></div>' +
+    '</time>' +
+    (index < 0 ? '' : terminalButton(node.hosts[index], r.id, index, 'SSH')) +
+    '</div>' +
     (r.host || r.devices ? resources(r) : '')
   );
 }
@@ -748,7 +797,15 @@ function showSampleNote(rows, rule) {
   }
   note.hidden = !note.childNodes.length;
 }
+$('poolFind').oninput = paintIdle;
+$('poolResume').onchange = () => {
+  $('resumeSSH').checked = $('poolResume').checked;
+};
+$('resumeSSH').onchange = () => {
+  $('poolResume').checked = $('resumeSSH').checked;
+};
 $('resetFilters').onclick = () => {
+  $('poolFind').value = '';
   $('duration').value = '0';
   $('hbm').value = '0';
   $('minCards').value = '1';
@@ -770,7 +827,9 @@ function paintIdle() {
       return { id: r.id, ip: r.ip, alias: r.alias, error: '已过期' };
     return r;
   });
+  const query = $('poolFind').value.trim().toLowerCase();
   const signature = JSON.stringify([
+    query,
     sampleError,
     $('monitor').checked,
     $('hbm').validity.valid,
@@ -783,11 +842,19 @@ function paintIdle() {
   ]);
   if (signature === lastPaint) return;
   lastPaint = signature;
-  const rows = snapshot.rows.map(describe);
+  const rows = snapshot.rows
+    .filter(
+      (r) =>
+        !query ||
+        [r.ip, r.alias, latest.nodes[r.id]?.name].some((s) => s?.toLowerCase().includes(query)),
+    )
+    .map(describe);
   const disabled = !latest.nodes.some((n) => n.inventory !== false);
   $('setupIdle').hidden = !disabled;
   $('filters').hidden = disabled;
-  for (const el of document.querySelectorAll('#inventory .key,#inventory footer,#only,#freeStats'))
+  for (const el of document.querySelectorAll(
+    '#inventory .key,#inventory footer,#only,#freeStats,#poolSearch',
+  ))
     el.hidden = disabled;
   $('scan').disabled = disabled || snapshot.busy;
   if (disabled) {
@@ -799,6 +866,7 @@ function paintIdle() {
   const rule = criteria();
   const matchCount = rows.filter((r) => (!filterFree || r.all) && r.matches.length >= rule.count).length;
   $('resetFilters').hidden =
+    !query &&
     !filterFree &&
     !$('filterMatch').checked &&
     !rule.minutes &&
@@ -811,7 +879,8 @@ function paintIdle() {
   const waiting = rows.filter((r) => r.pending).length;
   const unknown = rows.filter((r) => !r.pending && r.unknown).length;
   const available = rows.reduce((k, r) => k + (r.pending ? 0 : r.free), 0);
-  $('freeCount').textContent = waiting === rows.length ? '正在读取卡状态' : ready + ' 台整机空闲';
+  $('freeCount').textContent =
+    waiting && waiting === rows.length ? '正在读取卡状态' : ready + ' 台整机空闲';
   $('freeStats').textContent = '空闲物理卡 ' + available + ' 张';
   $('progress').textContent = waiting
     ? '采集中 ' + (rows.length - waiting) + ' / ' + rows.length
@@ -829,6 +898,7 @@ function paintIdle() {
     .filter((n) => n.inventory !== false)
     .map(({ name: title, id: i }) => {
       let list = rows.filter((r) => r.id === i);
+      if (query && !list.length) return '';
       const groupPending = list.some((r) => r.pending);
       const free = list.filter((r) => r.all).length,
         total = list.length;
@@ -892,11 +962,13 @@ function paintIdle() {
     })
     .join('');
   const focused = document.activeElement.closest(
-    '#pools [data-watch],#pools [data-group],#pools .resource',
+    '#pools [data-watch],#pools [data-group],#pools .resource,#pools [data-target]',
   );
   const attr =
-    focused && ['data-watch', 'data-group', 'data-machine'].find((k) => focused.hasAttribute(k));
-  $('pools').innerHTML = html;
+    focused &&
+    ['data-watch', 'data-group', 'data-machine', 'data-target'].find((k) => focused.hasAttribute(k));
+  $('pools').innerHTML =
+    html || '<p class="empty">没有匹配的服务器<button data-reset>清除筛选</button></p>';
   if (attr)
     $('pools')
       .querySelector(
@@ -968,6 +1040,13 @@ $('only').onclick = () => {
 };
 
 $('pools').onclick = async (e) => {
+  if (e.target.closest('[data-reset]')) {
+    $('resetFilters').click();
+    $('poolFind').focus();
+    return;
+  }
+  const terminal = e.target.closest('[data-terminal]');
+  if (terminal) return openTerminal(terminal);
   const local = e.target.closest('[data-group]');
   if (local) return loadIdle('refresh', Number(local.dataset.group));
   const b = e.target.closest('[data-ip]');
@@ -993,7 +1072,18 @@ document.addEventListener('visibilitychange', () => {
 });
 statusTick();
 
-$('enableIdle').onclick = $('configure').onclick = () => act('configure', {});
+$('enableIdle').onclick = $('configure').onclick = async () => {
+  $('enableIdle').disabled = $('configure').disabled = true;
+  $('enableIdle').textContent = $('configure').textContent = '正在打开…';
+  try {
+    await act('configure', {});
+  } finally {
+    setTimeout(() => {
+      $('enableIdle').disabled = $('configure').disabled = false;
+      $('enableIdle').textContent = $('configure').textContent = '管理本机配置';
+    }, 1200);
+  }
+};
 
 $('stop').onclick = async () => {
   if (!confirm('停止当前用户的面板和后台巡检？再次打开桌面快捷方式可恢复。')) return;

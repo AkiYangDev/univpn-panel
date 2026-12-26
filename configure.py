@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import subprocess
+import subprocess, time, msvcrt
 from tkinter import (
     Tk,
     Toplevel,
@@ -66,9 +66,63 @@ def locate(kind):
     return ""
 
 
+TITLE = "服务器 VPN · 本机配置"
+
+
+def activate_editor(pid):
+    import win32gui as gui, win32process, win32con
+
+    found = []
+
+    def match(hwnd, _):
+        if (
+            gui.GetWindowText(hwnd) == TITLE
+            and win32process.GetWindowThreadProcessId(hwnd)[1] == pid
+        ):
+            found.append(hwnd)
+
+    gui.EnumWindows(match, None)
+    if not found:
+        return False
+    hwnd = found[0]
+    if gui.IsIconic(hwnd):
+        gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+    target = (
+        gui.GetLastActivePopup(hwnd) if hasattr(gui, "GetLastActivePopup") else hwnd
+    )
+    try:
+        gui.SetForegroundWindow(target)
+    except gui.error:
+        gui.FlashWindow(hwnd, True)
+    return True
+
+
+def editor_lock():
+    cfg.DATA.mkdir(parents=True, exist_ok=True)
+    path = cfg.DATA / "editor.pid"
+    handle = (cfg.DATA / "editor.lock").open("a+b")
+    try:
+        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+    except OSError:
+        handle.close()
+        for _ in range(60):
+            try:
+                if activate_editor(int(path.read_text())):
+                    break
+            except (OSError, ValueError):
+                pass
+            time.sleep(0.1)
+        return None
+    path.write_text(str(psutil.Process().pid))
+    return handle
+
+
 class Editor:
     def __init__(self, win):
         self.win = win
+        win.title(TITLE)
+        win.iconbitmap(str(cfg.ROOT / "vpn.ico"))
+        win.protocol("WM_DELETE_WINDOW", self.close)
         self.items = cfg.groups() if cfg.CONFIG.exists() else []
         self.sites = cfg.sites()
         try:
@@ -78,8 +132,6 @@ class Editor:
             }
         except Exception:
             self.adapters = {}
-        win.title("服务器 VPN · 本机配置")
-        win.iconbitmap(str(cfg.ROOT / "vpn.ico"))
         win.columnconfigure(0, weight=1)
         win.rowconfigure(0, weight=1)
         body = ttk.Frame(win, padding=(24, 14))
@@ -115,10 +167,23 @@ class Editor:
             text="服务器，每行填 IP，后面可加别名和 SSH 用户名，例如 192.0.2.21  node-01  operator",
         ).grid(row=self.row, column=0, columnspan=3, sticky="w", pady=(6, 3))
         self.row += 1
+        box = ttk.Frame(body)
+        box.grid(row=self.row, column=0, columnspan=3, sticky="nsew")
         self.hosts = Text(
-            body, width=72, height=6, font=("Consolas", 10), wrap="none", undo=False
+            box,
+            width=72,
+            height=8,
+            font=("Consolas", 10),
+            wrap="none",
+            undo=True,
+            maxundo=100,
+            padx=6,
+            pady=4,
         )
-        self.hosts.grid(row=self.row, column=0, columnspan=3, sticky="nsew")
+        scroll = ttk.Scrollbar(box, orient="vertical", command=self.hosts.yview)
+        scroll.pack(side="right", fill="y")
+        self.hosts.configure(yscrollcommand=scroll.set)
+        self.hosts.pack(fill="both", expand=True)
         body.rowconfigure(self.row, weight=1)
         self.row += 1
         self.startup = BooleanVar(value=self.shortcut(True).exists())
@@ -141,6 +206,32 @@ class Editor:
                 side="left", padx=(0, 8)
             )
         self.refresh(0)
+        win.bind("<Control-s>", lambda _: self.save())
+        win.update_idletasks()
+        win.minsize(win.winfo_reqwidth(), min(515, win.winfo_reqheight()))
+
+    def snapshot(self):
+        return (
+            tuple(
+                v.get() for k, v in self.fields.items() if k not in ("pick", "password")
+            ),
+            self.hosts.get("1.0", "end-1c"),
+            self.startup.get(),
+        )
+
+    def can_leave(self):
+        if self.snapshot() == self.clean and not self.fields["password"].get():
+            return True
+        return messagebox.askyesno(
+            "尚未保存",
+            "放弃当前环境的修改吗？选择「否」可继续编辑。",
+            default="no",
+            parent=self.win,
+        )
+
+    def close(self):
+        if self.can_leave():
+            self.win.destroy()
 
     def field(
         self,
@@ -190,7 +281,14 @@ class Editor:
         self.load()
 
     def load(self, event=None):
-        self.index = self.widgets["pick"][1].current()
+        pick = self.widgets["pick"][1]
+        if event is not None:
+            if pick.current() == self.index:
+                return
+            if not self.can_leave():
+                pick.current(self.index)
+                return
+        self.index = pick.current()
         g = self.items[self.index] if self.index < len(self.items) else {}
         for k, v in self.fields.items():
             if k != "pick":
@@ -212,10 +310,13 @@ class Editor:
                 for h in g.get("hosts", [])
             ),
         )
+        self.hosts.edit_reset()
         self.kind()
+        self.clean = self.snapshot()
 
     def new(self):
-        self.refresh(len(self.items))
+        if self.can_leave():
+            self.refresh(len(self.items))
 
     def kind(self, event=None):
         kind = KINDS[self.fields["kind"].get()]
@@ -461,7 +562,7 @@ class Editor:
             "将替换当前未保存的输入。请核对网关和服务器，补填自己的账号和客户端信息后再保存。",
         ):
             return
-        self.new()
+        self.refresh(len(self.items))
         for k in ("name", "gateway"):
             self.fields[k].set(data[k])
         for k, choices in (("kind", KINDS), ("board", BOARDS)):
@@ -469,6 +570,7 @@ class Editor:
                 next(label for label, key in choices.items() if key == data[k])
             )
         self.hosts.insert("1.0", hosts)
+        self.hosts.edit_reset()
         self.kind(True)
 
     def delete(self):
@@ -481,11 +583,15 @@ class Editor:
         if cfg.groups() != self.items:
             return messagebox.showwarning("未保存", "配置已更改，请重新打开。")
         if messagebox.askyesno(
-            "删除环境", "同时移除该环境的本地密码配置，不会断开客户端。"
+            "删除环境",
+            f"确定删除「{self.items[self.index]['name']}」和本地密码配置吗？未保存的修改也会丢失。现有 VPN 连接将保留。",
+            default="no",
         ):
-            self.items.pop(self.index)
-            cfg.save(cfg.CONFIG, self.items)
-            self.refresh(0)
+            items = self.items.copy()
+            items.pop(self.index)
+            cfg.save(cfg.CONFIG, items)
+            self.items = items
+            self.refresh(min(self.index, len(items) - 1))
 
     def launch(self):
         if self.save(True):
@@ -531,6 +637,9 @@ def shortcuts(startup):
 
 
 if __name__ == "__main__":
+    instance = editor_lock()
+    if instance is None:
+        sys.exit(0)
     root = Tk()
     root.option_add("*Font", ("Microsoft YaHei UI", 10))
     ttk.Style().theme_use("vista")

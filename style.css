@@ -592,7 +592,7 @@ select {
 .machine {
   display: grid;
   align-items: center;
-  grid-template-columns: 23% 16% 37% 10% 14%;
+  grid-template-columns: 15% 14% 12% 33% 8% 10% 8%;
   padding: 0 14px;
   min-height: 46px;
   border-bottom: 1px solid var(--rule);
@@ -813,7 +813,7 @@ dialog .bar {
     font-size: 13px;
   }
   .machine {
-    grid-template-columns: 22% 15% 39% 10% 14%;
+    grid-template-columns: 22% 14% 34% 9% 12% 9%;
     padding-inline: 7px;
   }
   .slots {
@@ -1174,7 +1174,7 @@ input[type='checkbox'] {
 #hbm {
   width: 65px;
 }
-.monitoring {
+.resumePool {
   margin-left: auto;
 }
 #matchCount,
@@ -1247,4 +1247,64 @@ input[type='checkbox'] {
 }
 #hbm:invalid {
   border-color: var(--error);
+}
+
+#poolSearch {
+  margin-left: auto;
+}
+#only {
+  margin-left: 8px;
+}
+#inventory .section-title {
+  flex-wrap: wrap;
+  row-gap: 8px;
+  padding-block: 10px;
+}
+.poolAlias {
+  color: var(--muted);
+  font-size: 13px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  padding-right: 10px;
+}
+.machine .terminal {
+  justify-self: end;
+  width: auto;
+  gap: 4px;
+  padding: 0 6px;
+  color: var(--accent);
+  font-weight: 500;
+}
+.machine .terminal:hover {
+  background: #efeffc;
+}
+.machine .terminal svg {
+  width: 16px;
+  height: 16px;
+}
+@media (max-width: 1090px) {
+  .machine {
+    grid-template-columns: 22% 14% 34% 9% 12% 9%;
+  }
+  .poolAlias {
+    display: none;
+  }
+  .machine .terminal {
+    padding: 0 2px;
+  }
+}
+@media (max-width: 870px) {
+  .machine .terminal svg {
+    display: none;
+  }
+  .resumePool {
+    margin-left: 0;
+  }
+}
+
+.terminal:disabled {
+  cursor: default;
+  color: var(--muted);
+  background: transparent;
 }

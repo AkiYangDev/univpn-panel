@@ -747,3 +747,55 @@ class RecoveryTests(unittest.TestCase):
         )
         read.assert_called_once()
         launch.assert_not_called()
+
+
+class EditorFlow(unittest.TestCase):
+    def test_unsaved_switch_and_close(self):
+        window = configure.Tk()
+        window.withdraw()
+        self.addCleanup(window.destroy)
+        with (
+            patch.object(cfg, "adapters", return_value={}),
+            patch.object(
+                configure.Editor, "shortcut", return_value=cfg.DATA / "no-link"
+            ),
+        ):
+            editor = configure.Editor(window)
+        pick = editor.widgets["pick"][1]
+        with patch.object(configure.messagebox, "askyesno", return_value=False) as ask:
+            self.assertTrue(editor.can_leave())
+            editor.fields["password"].set("example")
+            self.assertFalse(editor.can_leave())
+            editor.fields["password"].set("")
+            editor.hosts.insert("end", " unsaved-draft")
+            pick.current(1)
+            editor.load(True)
+            self.assertEqual(pick.current(), 0)
+            self.assertIn(" unsaved-draft", editor.hosts.get("1.0", "end"))
+            editor.new()
+            self.assertEqual(editor.index, 0)
+            editor.close()
+            self.assertTrue(window.winfo_exists())
+            ask.return_value = True
+            pick.current(1)
+            editor.load(True)
+            self.assertEqual(editor.index, 1)
+            self.assertNotIn(" unsaved-draft", editor.hosts.get("1.0", "end"))
+            self.assertTrue(editor.can_leave())
+            from tkinter import TclError
+
+            self.assertRaises(TclError, editor.hosts.edit_undo)
+
+    def test_editor_singleton(self):
+        first = configure.editor_lock()
+        self.assertIsNotNone(first)
+        try:
+            with patch.object(
+                configure, "activate_editor", return_value=True
+            ) as activate:
+                self.assertIsNone(configure.editor_lock())
+                activate.assert_called_once_with(os.getpid())
+        finally:
+            first.close()
+        with configure.editor_lock() as third:
+            self.assertFalse(third.closed)

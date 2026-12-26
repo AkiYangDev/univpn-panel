@@ -808,7 +808,7 @@ def api(action, body):
             runtime.command("configure"),
             creationflags=cfg.CWD_FLAGS,
         )
-        return {"ok": True}
+        return {"ok": True, "message": "正在打开本机配置…"}
     i = body.get("id")
     if action == "idle":
         if body.get("mode") not in ("view", "refresh", "poll", "monitor"):

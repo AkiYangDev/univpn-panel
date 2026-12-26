@@ -107,6 +107,17 @@
         <div class="section-title">
           <h1 id="freeCount">正在查询</h1>
           <span id="freeStats"></span>
+          <label class="search" id="poolSearch">
+            <svg><use href="#search" /></svg
+            ><input
+              type="search"
+              id="poolFind"
+              aria-label="搜索机器 IP、别名或环境"
+              placeholder="搜索 IP、别名或环境"
+              autocomplete="off"
+              spellcheck="false"
+            /><kbd>/</kbd>
+          </label>
           <button id="only" aria-pressed="false">只看整机空闲</button>
         </div>
         <div id="filters">
@@ -137,6 +148,11 @@
           <label><input type="checkbox" id="filterMatch" /> 仅看符合</label>
           <b id="matchCount" role="status"></b>
           <button id="resetFilters" hidden>重置筛选</button>
+          <label
+            class="resumePool"
+            title="远端需已安装 tmux。与连接状态页的设置同步，只对新开的终端生效。"
+            ><input id="poolResume" type="checkbox" /> SSH 断线恢复 · tmux</label
+          >
           <label class="monitoring"><input type="checkbox" id="monitor" /> 每分钟采集</label>
         </div>
         <div id="sampleNote" hidden role="status"></div>

@@ -35,12 +35,14 @@ const path = require('node:path');
       },
       hosts: Array.from({ length: [6, 5, 3][id] }, (_, j) => ({
         ip: '198.51.100.' + (id * 20 + j + 1),
+        ssh: j === 0 && id === 0 ? null : 'vpn-node-' + id + '-' + j,
         alias: ['research', 'verify', 'lab'][id] + '-' + (j + 1),
         ms: [15, 20, 39, 24, 30, 24][j] + id * 17,
       })),
     }));
     nodes[1].hosts[2].ms = -1;
     nodes[1].phase = '部分可达';
+    const sshRequests = [];
     let requests = [],
       errors = [],
       idleFailed = false,
@@ -118,6 +120,10 @@ const path = require('node:path');
             busy: false,
           },
         });
+      if (u.pathname === '/ssh') {
+        sshRequests.push(r.request().postDataJSON());
+        return r.fulfill({ json: { ok: true, message: '已请求打开 SSH 终端' } });
+      }
       if (u.pathname === '/otp') {
         requests.push(r.request().postDataJSON());
         return r.fulfill({ json: { ok: true } });
@@ -162,6 +168,22 @@ const path = require('node:path');
     assert.equal(await pg.locator('.machine').count(), 14);
     if (process.argv.includes('--screenshots'))
       await pg.screenshot({ path: 'docs/inventory.png', fullPage: true });
+    await pg.keyboard.press('/');
+    assert.ok(await pg.locator('#poolFind').evaluate((el) => el === document.activeElement));
+    await pg.fill('#poolFind', 'RESEARCH-6');
+    assert.equal(await pg.locator('.machine').count(), 1);
+    await pg.check('#poolResume');
+    await pg.locator('.machine .terminal').click();
+    assert.deepEqual(sshRequests, [{ id: 0, host: 5, resume: true }]);
+    assert.ok(await pg.locator('#resumeSSH').isChecked());
+    assert.equal(await pg.inputValue('#poolFind'), 'RESEARCH-6');
+    await pg.fill('#poolFind', 'unmatched');
+    await pg.click('[data-reset]');
+    assert.equal(await pg.locator('.machine').count(), 14);
+    await pg.fill('#poolFind', '验证区');
+    assert.equal(await pg.locator('.machine').count(), 5);
+    assert.equal(await pg.locator('.machine .terminal:disabled').count(), 1);
+    await pg.click('#resetFilters');
     await pg.locator('.resource summary').first().click();
     assert.equal(await pg.locator('.resource[open] tbody tr').count(), 8);
     await pg.locator('.resource summary').first().click();
