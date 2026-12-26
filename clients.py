@@ -2,10 +2,10 @@
 
 import os
 import subprocess
-import sys
 import psutil
 from pathlib import Path
 import profiles as cfg
+import runtime
 
 
 def client(g):
@@ -123,15 +123,7 @@ def official(g, i, mode, revision):
     client(g)
     try:
         out = subprocess.run(
-            [
-                sys.executable,
-                "-I",
-                "-B",
-                cfg.ROOT / "official.py",
-                mode,
-                str(i),
-                revision,
-            ],
+            runtime.command("official", mode, str(i), revision, console=True),
             capture_output=True,
             timeout=18,
             creationflags=cfg.CWD_FLAGS,

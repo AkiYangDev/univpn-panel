@@ -7,6 +7,9 @@ import subprocess
 import sys
 import time
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import runtime
+
 ROOT = Path(__file__).resolve().parent
 DATA = Path(os.environ["LOCALAPPDATA"]) / "UniVPNPanel"
 
@@ -39,7 +42,7 @@ def supervise(
 
 def main():
     DATA.mkdir(parents=True, exist_ok=True)
-    command = [sys.executable, "-I", "-B", str(ROOT / "panel.py")]
+    command = runtime.command("panel")
     silent = "--silent" in sys.argv
     with open(DATA / "watch.lock", "a+b") as file:
         try:

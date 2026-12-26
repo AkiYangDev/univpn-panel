@@ -160,7 +160,10 @@ function gateway(n, now) {
     i +
     '">自动维护<span></span></button></div>' +
     (note || action ? '<div class="note">' + esc(note || '') + action + '</div>' : '') +
+    '<div class="tools">' +
     reliability(n) +
+    act('diagnose', '诊断', 'diagnose', '诊断 ' + n.name) +
+    '</div>' +
     '</div></article>'
   );
 }
@@ -181,7 +184,9 @@ function serverList(nodes) {
     env.dataset.keys = names;
   }
   const group = env.value;
-  const hosts = nodes.flatMap((n) => n.hosts.map((h) => ({ ...h, env: n.name, id: n.id })));
+  const hosts = nodes.flatMap((n) =>
+    n.hosts.map((h, index) => ({ ...h, index, env: n.name, id: n.id })),
+  );
   const limit = Math.max(50, Math.ceil(Math.max(...hosts.map((h) => h.ms || 0)) / 50) * 50);
   const rows = hosts.filter(
     (h) =>
@@ -225,6 +230,7 @@ function serverList(nodes) {
         h.ip +
         icon('copy') +
         '</button>' +
+        '<div class="sshCell">' +
         (h.alias === h.ip
           ? '<span class="unset">—</span>'
           : '<button class="alias" data-alias="' +
@@ -236,6 +242,15 @@ function serverList(nodes) {
             '</span>' +
             icon('copy') +
             '</button>') +
+        '<button class="terminal" data-terminal="' +
+        h.id +
+        '" data-host="' +
+        h.index +
+        '" title="' +
+        (h.ssh ? '打开 SSH · ' + esc(h.ssh) : '请先在配置中填写 SSH 用户名') +
+        '" aria-label="SSH 登录 ' +
+        h.ip +
+        '"><svg viewBox="0 0 20 20"><rect x="1" y="3" width="18" height="14" rx="2"/><path d="m5 7 3 3-3 3m5 0h4"/></svg></button></div>' +
         '<div class="latency" title="从建立连接到收到 SSH 标识，含代理耗时。当前满刻度 ' +
         limit +
         ' ms">' +
@@ -324,6 +339,8 @@ function render(d) {
     $('summary').classList.toggle('issue', !!stale);
   }
   renderEvents(d);
+  if (view === 'timeline') loadQuality();
+  if (idleView) paintIdle();
   const modal = $('otp');
   const current = nodes.find(
     (n) => n.otp && String(n.id) === modal.dataset.target && String(n.expiry) === modal.dataset.expiry,
@@ -340,6 +357,7 @@ function promptCode(n) {
   $('otp-title').textContent = n.name + ' 二次验证';
   $('ttl').textContent = '请在本次验证窗口内提交';
   $('codeError').hidden = true;
+  $('notice').close();
   $('otp').showModal();
   $('code').focus();
 }
@@ -385,12 +403,23 @@ async function copy(text) {
 $('servers').onclick = (e) => {
   const b = e.target.closest('button');
   if (!b) return;
+  if (b.disabled) return;
   if (b.hasAttribute('data-clear')) {
     $('find').value = '';
     $('environment').value = '';
     setProblems(false);
     $('find').focus();
     return;
+  }
+  if (b.hasAttribute('data-terminal')) {
+    const id = Number(b.dataset.terminal),
+      host = Number(b.dataset.host);
+    if (!latest.nodes[id].hosts[host].ssh)
+      return explain(
+        '还未配置 SSH',
+        '打开「管理本机配置」，按 IP、别名、SSH 用户名的顺序填写这一行，再保存。',
+      );
+    return act('ssh', { id, host });
   }
   copy(b.dataset.ip || b.dataset.alias);
 };
@@ -440,6 +469,17 @@ $('grid').onclick = async (e) => {
   const b = e.target.closest('button');
   if (!b) return;
   const { action: a, id } = b.dataset;
+  if (a === 'diagnose') {
+    explain(latest.nodes[id].name + ' · 连接诊断', '正在检查本机网络和网关…');
+    const ticket = ++diagnostic;
+    try {
+      const data = await api('diagnose', { id: Number(id) });
+      if (ticket === diagnostic) $('explain').textContent = data.message;
+    } catch (err) {
+      if (ticket === diagnostic) $('explain').textContent = err.message;
+    }
+    return;
+  }
   if (a === 'gate') return copy(latest.nodes[id].gate);
   if (a === 'enter') {
     promptCode(latest.nodes[id]);
@@ -556,7 +596,12 @@ function deviceRow(r) {
 }
 function paintIdle() {
   if (!snapshot || !latest) return;
-  const signature = JSON.stringify([snapshot.rows, filterFree, snapshot.busy]);
+  const signature = JSON.stringify([
+    snapshot.rows,
+    filterFree,
+    snapshot.busy,
+    latest.nodes.map((n) => n.threshold),
+  ]);
   if (signature === lastPaint) return;
   lastPaint = signature;
   const rows = snapshot.rows.map(describe);
@@ -597,6 +642,23 @@ function paintIdle() {
         ' / ' +
         total +
         ' 空闲</span>' +
+        '<select class="watchCards" aria-label="' +
+        esc(title) +
+        ' 空闲提醒" data-watch="' +
+        i +
+        '"><option value="0">空闲提醒 · 关</option>' +
+        Array.from(
+          { length: 8 },
+          (_, k) =>
+            '<option value="' +
+            (k + 1) +
+            '" ' +
+            (latest.nodes[i].threshold === k + 1 ? 'selected' : '') +
+            '>至少 ' +
+            (k + 1) +
+            ' 张空闲</option>',
+        ).join('') +
+        '</select>' +
         '<button class="localRefresh" data-group="' +
         i +
         '" title="只刷新' +
@@ -641,6 +703,7 @@ async function loadIdle(mode, id = null) {
 }
 function changeView(target) {
   view = target;
+  if (target === 'timeline') loadQuality(true);
   idleView = view === 'capacity';
   $('inventory').hidden = !idleView;
   $('connections').hidden = view !== 'network';
@@ -710,3 +773,115 @@ $('stop').onclick = async () => {
     toast(e.message);
   }
 };
+let diagnostic = 0,
+  series = 0,
+  qualityTime = 0;
+function explain(title, message) {
+  diagnostic++;
+  $('noticeTitle').textContent = title;
+  $('explain').textContent = message;
+  $('notice').showModal();
+}
+$('dismiss').onclick = () => $('notice').close();
+$('pools').onchange = async (e) => {
+  const el = e.target;
+  if (!el.matches('[data-watch]')) return;
+  const id = Number(el.dataset.watch),
+    threshold = Number(el.value);
+  const previous = latest.nodes[id].threshold || 0;
+  if (
+    threshold &&
+    !confirm(
+      '允许每 5 分钟通过 SSH 查询「' +
+        latest.nodes[id].name +
+        '」？关闭网页后仍会检查，找到单机至少 ' +
+        threshold +
+        ' 张空闲卡时通知一次并停止。',
+    )
+  ) {
+    el.value = previous;
+    return;
+  }
+  el.disabled = true;
+  await act('alert', { id, threshold });
+  el.value = latest.nodes[id].threshold || 0;
+  el.disabled = false;
+};
+function localTime(t) {
+  return new Date(t * 1000).toLocaleString('zh-CN', {
+    month: 'numeric',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  });
+}
+$('period').onchange = $('qualityGroup').onchange = () => loadQuality(true);
+async function loadQuality(force = false) {
+  if (!latest || (!force && Date.now() - qualityTime < 60000)) return;
+  qualityTime = Date.now();
+  const selection = $('qualityGroup');
+  if (!selection.options.length)
+    selection.replaceChildren(...latest.nodes.map((n) => new Option(n.name, n.id)));
+  const ticket = ++series;
+  const id = Number(selection.value),
+    days = Number($('period').value);
+  $('chart').replaceChildren();
+  $('restored').replaceChildren();
+  $('detail').textContent = '';
+  $('metrics').textContent = '读取中…';
+  try {
+    const data = await api('quality', { id, days });
+    if (ticket !== series) return;
+    const rows = data.buckets;
+    const total = rows.reduce((a, r) => a + r.count, 0),
+      bad = rows.reduce((a, r) => a + r.down, 0);
+    $('metrics').textContent = total
+      ? '可达率 ' +
+        (((total - bad) * 100) / total).toFixed(2) +
+        '%　中断 ' +
+        data.incidents +
+        ' 次　共 ' +
+        total +
+        ' 轮　·　每格 ' +
+        days +
+        ' 小时'
+      : '暂无记录，首次巡检后开始统计';
+    const max = Math.max(1, ...rows.map((r) => r.ms || 0));
+    const bars = rows.map((r) => {
+      const b = document.createElement('button');
+      b.className = r.down ? 'interrupted' : r.count ? 'measured' : 'blank';
+      const text =
+        localTime(r.at) +
+        ' 起　' +
+        (r.count
+          ? (r.ms === null ? '整组不可达' : '平均 ' + r.ms + ' ms') +
+            '　不可达 ' +
+            r.down +
+            ' / ' +
+            r.count +
+            ' 轮'
+          : '没有样本');
+      b.title = text;
+      b.setAttribute('aria-label', text);
+      b.onclick =
+        b.onmouseenter =
+        b.onfocus =
+          () => {
+            $('detail').textContent = text;
+          };
+      b.innerHTML =
+        '<svg viewBox="0 0 10 100" preserveAspectRatio="none"><rect width="10" height="' +
+        ((100 * (r.ms || 0)) / max).toFixed(2) +
+        '"/></svg>';
+      return b;
+    });
+    $('chart').replaceChildren(...bars);
+    $('detail').textContent = '从左到右为 SSH 平均响应时间，红线表示该时段出现过整组不可达。';
+    $('restored').textContent =
+      data.restored.map(([t, d]) => localTime(t) + ' 恢复，距首次整组不可达 ' + d + ' 秒').join('\n') ||
+      '本时段没有恢复记录';
+  } catch {
+    if (ticket === series) $('metrics').textContent = '读取失败，请检查本机数据目录或稍后重试';
+  }
+}

@@ -6,7 +6,7 @@
 
 面板每分钟检查一次各组服务器的 SSH 响应。打开「自动维护」后，连续三轮整组都不通，面板才会尝试恢复这一组的连接。网关要求二次验证时，仍需要你输入验证码。
 
-[下载 Windows 版 ZIP](https://github.com/AkiYangDev/univpn-panel/releases/latest/download/UniVPN-Panel-Windows-x64.zip) · [首次配置](#首次配置) · [同时连接多个网关](docs/guide.md#多个网关) · [自动重连](#断线后会怎样) · [更新记录](https://github.com/AkiYangDev/univpn-panel/releases)
+[下载 Windows 免安装版](https://github.com/AkiYangDev/univpn-panel/releases/latest/download/ServerVPN-Windows-x64.zip) · [首次配置](#首次配置) · [同时连接多个网关](docs/guide.md#多个网关) · [自动重连](#断线后会怎样) · [更新记录](https://github.com/AkiYangDev/univpn-panel/releases)
 
 ![三个 VPN 网关下的服务器和 SSH 响应时间，图中均为示例数据](docs/overview.png)
 
@@ -14,9 +14,11 @@
 
 ## 工具下载
 
-适用于 Windows 10 / 11 x64。已有联软 UniVPN 和 64 位 Python 3.11–3.14，可以直接[开始配置](#首次配置)。
+推荐用 [Windows x64 免安装版](https://github.com/AkiYangDev/univpn-panel/releases/latest/download/ServerVPN-Windows-x64.zip)。完整解压，双击 `ServerVPN.exe`，不用装 Python。保留同目录的 `_internal` 和 `ServerVPNWorker.exe`。VPN 客户端需另装，已装好的可以继续用。
 
-- [Python 3.14.11 安装包](https://www.python.org/ftp/python/3.14.11/python-3.14.11-amd64.exe)（[官网](https://www.python.org/downloads/release/python-31411/)）。安装时勾选 `Add python.exe to PATH`，保留 pip 和 Tcl/Tk。
+适用于 Windows 10 / 11 x64。打开 SSH 终端需要 Windows OpenSSH 客户端。装了 Windows Terminal 会优先用它，否则打开普通控制台。
+
+- 只有[源码版](https://github.com/AkiYangDev/univpn-panel/releases/latest/download/UniVPN-Panel-Windows-x64.zip)需要 Python 3.11–3.14 x64。[Python 3.14.11 安装包](https://www.python.org/ftp/python/3.14.11/python-3.14.11-amd64.exe)（[官网](https://www.python.org/downloads/release/python-31411/)）。安装时勾选 `Add python.exe to PATH`，保留 pip 和 Tcl/Tk。
 - [联软 UniVPN 安装包](https://download.leagsoft.com/download/UniVPN/win/univpn-win-full-10781.20.0.0727-signed.zip)（[联软下载中心](https://www.leagsoft.com/doc/article/103107.html)）。优先用单位提供的版本。上面的链接对应 10781.20.0.0727，已用它验证过本机连接识别。
 
 同时连几个网关时，还可以用 [uvpn](https://github.com/howtomakeaname/univpn-cli/releases/download/v0.2.1/uvpn_v0.2.1_windows_amd64.zip) 或 [UniSpoke](https://github.com/NixaVulpi/UniSpoke/releases/download/v0.3.3/unispoke-windows-amd64.exe)。这两个是第三方客户端，只用官方 UniVPN 可以跳过。[多网关配置和下载校验](docs/guide.md#多个网关)
@@ -24,12 +26,12 @@
 ## 首次配置
 
 1. 在 UniVPN 里用自己的账号连上网关，先别断开。
-2. [下载面板](https://github.com/AkiYangDev/univpn-panel/releases/latest/download/UniVPN-Panel-Windows-x64.zip)，完整解压到准备长期存放的目录。双击 `setup.cmd`，等它联网装完依赖，会弹出「本机配置」。
+2. [下载面板](https://github.com/AkiYangDev/univpn-panel/releases/latest/download/ServerVPN-Windows-x64.zip)，完整解压到准备长期存放的目录。双击 `ServerVPN.exe` 打开「本机配置」。选用源码版时，双击 `setup.cmd` 联网安装依赖。
 3. 客户端选「官方 UniVPN」。从「本机连接」里选你刚才连上的那一条，网关地址会自动填好。连接叫什么都行。也可以留空，手填网关 IPv4 和端口，面板会去找本机已保存的连接。
 4. 填上自己的 VPN 用户名，在「服务器」里先填一个平时能连的 IP。点「检查网卡」，核对这台机器走的是哪张 VPN 网卡。密码和验证码仍然在 UniVPN 里输。
 5. 保留「仅检查连接」，点「保存并打开」。如果 IP 旁边出现了毫秒数，说明已经收到了这台机器的 SSH 响应。到这一步还没有登录服务器。
 
-以后从桌面打开「服务器 VPN」，或者双击 `start.cmd`。旧版快捷方式仍叫 UniVPN Panel。
+以后从桌面打开「服务器 VPN」，也可以双击 `ServerVPN.exe`（源码版为 `start.cmd`）。旧版快捷方式仍叫 UniVPN Panel。
 
 要加机器，点「管理本机配置」，每行写一个 IP。后面可以跟别名和 SSH 用户名。
 
@@ -39,7 +41,15 @@
 198.51.100.23 node-03 operator
 ```
 
-示例地址要换成自己的。可以按环境筛选，也可以点「只看异常」找出超时和未检测的机器。点 IP 或别名就能复制，面板不会改你的 SSH 配置。
+示例地址要换成自己的。可以按环境筛选，也可以点「只看异常」找出超时和未检测的机器。点 IP 或别名就能复制，面板不会覆盖你的 SSH 配置。
+
+## 登录服务器
+
+填好 SSH 用户名后，点别名旁的终端图标。面板根据这台服务器所属的网关选路。首次连接请核对主机指纹，登录用自己的 SSH 密钥或在终端输入密码。
+
+面板会单独生成 OpenSSH 配置，可以给 VS Code 或命令行使用。[怎么用生成的别名](docs/guide.md#使用生成的-ssh-配置)
+
+给同事配同一批机器时，在「管理本机配置」里选中已保存的环境，点「导出」。对方点「导入」，核对地址后补上自己的账号和客户端信息。文件包含内网地址，请勿公开分享。
 
 ## 断线后会怎样
 
@@ -49,11 +59,17 @@
 - 即使整组都不通，只要官方 UniVPN 仍在线，或代理还有活动连接，面板就会保留现有会话。
 - 网关要求二次验证时，需要你本人输入验证码。遇到证书弹窗或登录结果不明，自动登录会暂停，原因可以在「连接记录」里查到。
 
+双击系统托盘图标打开面板，右键可查看各组状态、检测或恢复指定连接。电脑唤醒、网卡地址或出站接口变化时会提前检查，仍按原有规则重连。
+
+点网关旁的「诊断」可以检查本机网络、网关端口、网卡路由和代理状态。在「连接记录」选择网关，查看过去 24 小时或 7 天的 SSH 延迟、中断次数和恢复耗时。
+
 VPN 恢复后，已经断开的 SSH 终端仍需重新登录。
 
 ## 机器空闲
 
 如果你用的是昇腾服务器，还可以在「机器空闲」里看每台机器的八张物理卡。此功能单独开启，需要 SSH 账号和已核对的主机密钥。[配置方法和空闲判断标准](docs/guide.md#查询空闲卡)
+
+想等一台空闲机器，在对应环境右侧选择需要的空闲卡数（1–8 张）。确认后，即使关闭网页也会每 5 分钟查询一次。只要有一台机器符合条件，就会发出 Windows 通知并停止这次提醒。
 
 ![按环境查看空闲卡，图中均为示例数据](docs/inventory.png)
 

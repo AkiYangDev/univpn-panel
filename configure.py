@@ -18,6 +18,7 @@ from tkinter import (
 )
 import psutil
 import profiles as cfg
+import runtime, sharing, json
 
 KINDS = {"官方 UniVPN": "official", "uvpn (univpn-cli)": "uvpn", "UniSpoke": "unispoke"}
 BOARDS = {"仅检查连接": "off", "双芯片 / 8 卡": "dual", "单芯片 / 8 卡": "single"}
@@ -129,6 +130,8 @@ class Editor:
         actions.grid(row=self.row, column=0, columnspan=3, sticky="ew")
         for text, action in [
             ("新增环境", self.new),
+            ("导入", self.import_group),
+            ("导出", self.export_group),
             ("删除当前", self.delete),
             ("SSH 密码…", self.ssh),
             ("保存", self.save),
@@ -412,6 +415,62 @@ class Editor:
             "已保存", "SSH 密码设置已更新。查询前请先独立核对各服务器的 SSH 主机密钥。"
         )
 
+    def export_group(self):
+        if self.index >= len(self.items):
+            return messagebox.showinfo("导出", "请先保存当前环境。")
+        if not messagebox.askyesno(
+            "导出已保存的环境",
+            "包含环境名、网关、设备类型、服务器 IP 和别名。请仅在可信团队内分享，不要上传到公开仓库。",
+        ):
+            return
+        path = filedialog.asksaveasfilename(
+            defaultextension=".json", initialfile="servers.json"
+        )
+        if not path:
+            return
+        try:
+            dest = Path(path).resolve()
+            if cfg.DATA.resolve() in dest.parents or dest.suffix.lower() != ".json":
+                raise ValueError("请另选一个本机配置目录以外的 JSON 文件")
+            dest.write_text(
+                json.dumps(
+                    sharing.export_group(self.items[self.index]),
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+                "utf8",
+            )
+        except (OSError, ValueError) as e:
+            messagebox.showerror("未导出", str(e))
+
+    def import_group(self):
+        path = filedialog.askopenfilename(filetypes=[("JSON", "*.json")])
+        if not path:
+            return
+        try:
+            if Path(path).stat().st_size > 1024 * 1024:
+                raise ValueError()
+            data = json.loads(Path(path).read_text("utf-8-sig"))
+            hosts = sharing.draft(data)
+        except (OSError, ValueError, TypeError, AttributeError, KeyError):
+            return messagebox.showerror(
+                "未导入", "请选择有效的环境 JSON，文件不能超过 1 MB。"
+            )
+        if not messagebox.askyesno(
+            "导入新环境",
+            "将替换当前未保存的输入。请核对网关和服务器，补填自己的账号和客户端信息后再保存。",
+        ):
+            return
+        self.new()
+        for k in ("name", "gateway"):
+            self.fields[k].set(data[k])
+        for k, choices in (("kind", KINDS), ("board", BOARDS)):
+            self.fields[k].set(
+                next(label for label, key in choices.items() if key == data[k])
+            )
+        self.hosts.insert("1.0", hosts)
+        self.kind(True)
+
     def delete(self):
         if self.index >= len(self.items):
             return
@@ -430,15 +489,7 @@ class Editor:
 
     def launch(self):
         if self.save(True):
-            subprocess.Popen(
-                [
-                    str(Path(sys.executable).with_name("pythonw.exe")),
-                    "-I",
-                    "-B",
-                    cfg.ROOT / "watch.py",
-                ],
-                creationflags=cfg.CWD_FLAGS,
-            )
+            subprocess.Popen(runtime.command("watch"), creationflags=cfg.CWD_FLAGS)
             self.win.destroy()
 
     @staticmethod
@@ -459,16 +510,21 @@ def shortcuts(startup):
     for boot in (False, True):
         path = Editor.shortcut(boot)
         link = shell.CreateShortcut(str(path))
-        if path.exists() and Path(link.WorkingDirectory) != cfg.ROOT:
-            raise ValueError("快捷方式同名冲突，请先检查旧安装")
+        if path.exists() and Path(link.WorkingDirectory) != runtime.APP:
+            if not messagebox.askyesno(
+                "更新快捷方式",
+                f"发现旧快捷方式 {path.name}，目录为 {link.WorkingDirectory}。是否改用当前安装目录？取消将保留该快捷方式。",
+            ):
+                continue
         if boot and not startup:
             if path.exists():
                 path.unlink()
             continue
-        link.TargetPath = str(Path(sys.executable).with_name("pythonw.exe"))
-        link.WorkingDirectory = str(cfg.ROOT)
-        link.Arguments = f'-I -B "{cfg.ROOT / "watch.py"}"' + (
-            " --silent" if boot else ""
+        command = runtime.command("watch")
+        link.TargetPath = command[0]
+        link.WorkingDirectory = str(runtime.APP)
+        link.Arguments = subprocess.list2cmdline(
+            command[1:] + (["--silent"] if boot else [])
         )
         link.IconLocation = str(cfg.ROOT / "vpn.ico") + ",0"
         link.Save()

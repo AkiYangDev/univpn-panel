@@ -1,11 +1,11 @@
-"""In-memory NPU snapshot shared between tabs. No background schedule."""
+"""In-memory NPU snapshot shared between tabs. Background polling requires an explicit watch."""
 
 import json
 import subprocess
-import sys
 import threading
 import time
-from pathlib import Path
+
+import runtime
 
 TTL = 300
 MIN_REFRESH = 60
@@ -31,14 +31,16 @@ class Inventory:
 
     def view(self, nodes, mode, group=None):
         if (
-            mode not in ("view", "refresh", "poll")
+            mode not in ("view", "refresh", "poll", "watch")
             or group is not None
             and (type(group) is not int or group not in range(len(nodes)))
         ):
             return None
         stamp = int(time.time())
         with self.lock:
-            self.until = time.monotonic() + LEASE
+            self.until = max(
+                self.until, time.monotonic() + (150 if mode == "watch" else LEASE)
+            )
             order = []
             rows = []
             for i, n in enumerate(nodes):
@@ -69,7 +71,9 @@ class Inventory:
                             row["error"] = "未采集"
                         selected = group is None or i == group
                         if selected and (
-                            not valid or mode == "refresh" and age >= MIN_REFRESH
+                            not valid
+                            or mode in ("refresh", "watch")
+                            and age >= MIN_REFRESH
                         ):
                             order.append(job)
                     rows.append((job, row))
@@ -92,13 +96,7 @@ class Inventory:
         proc = watchdog = None
         try:
             proc = subprocess.Popen(
-                [
-                    sys.executable,
-                    "-I",
-                    "-B",
-                    str(Path(__file__).with_name("idle_worker.py")),
-                    self.revision,
-                ],
+                runtime.command("idle_worker", self.revision, console=True),
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,

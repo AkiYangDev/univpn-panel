@@ -1,4 +1,4 @@
-"""Windows local VPN monitor. SSH authentication only for on-demand NPU checks."""
+"""Windows VPN monitor with opt-in inventory checks and a native tray."""
 
 import os, sys, json, socket, time, threading, subprocess, secrets, re
 from pathlib import Path
@@ -14,6 +14,7 @@ import reliability as health
 
 import profiles as cfg
 import clients
+import runtime, sshbridge, quality, tray, sqlite3
 import psutil
 
 DATA = cfg.DATA
@@ -69,6 +70,13 @@ events = load("history.json", [])
 # Reordering or editing profiles must never inherit another gateway's permissions.
 saved = load("options.json", {})
 keys = [cfg.tunnel_key(g) for g in GROUPS]
+alerts = {
+    k: v
+    for k, v in load("alerts.json", {}).items()
+    if k in keys and type(v) == int and 1 <= v <= 8
+}
+quality_path = DATA / "quality.db"
+aliases = {}
 settings = {
     "auto": [saved.get(k, {}).get("auto", False) for k in keys],
     "last": [saved.get(k, {}).get("last", 0) for k in keys],
@@ -261,6 +269,11 @@ def observe(i, phase, link, vals, users, scheduled):
         if not link or not v or v < 0:
             inventory.invalidate((i, j))
         h["ms"] = v
+    if scheduled or (good and r["since"]):
+        try:
+            quality.store(quality_path, keys[i], stamp, vals, r["since"])
+        except sqlite3.Error:
+            n["history_error"] = True
     restored = health.sample(r, stamp, good, scheduled)
     if restored:
         log(i, restored)
@@ -586,6 +599,8 @@ def snapshot():
     return [
         dict(
             n,
+            hosts=[dict(h, ssh=aliases.get((i, j))) for j, h in enumerate(n["hosts"])],
+            threshold=alerts.get(keys[i], 0),
             stats=health.summary(policy(i), stamp),
             since=policy(i)["since"],
             retry=max(policy(i)["next"], health.cooldown(policy(i), stamp, kind(i))),
@@ -593,6 +608,149 @@ def snapshot():
         )
         for i, n in enumerate(state)
     ]
+
+
+def network_signature():
+    stats = psutil.net_if_stats()
+    return tuple(
+        sorted(
+            (name, a.address)
+            for name, rows in psutil.net_if_addrs().items()
+            if name in stats and stats[name].isup
+            for a in rows
+            if a.family == socket.AF_INET
+            and not a.address.startswith(("127.", "169.254."))
+        )
+    )
+
+
+def network_changed():
+    with lock:
+        requests.update(IDS)
+        wake.set()
+
+
+def diagnose(i):
+    if not network_signature():
+        return "本机没有可用的 IPv4 地址，请检查 Wi-Fi 或网线"
+    if not cfg.best(GATES[i][0]):
+        return "本机没有到网关的路由，请检查网络连接"
+    links = tcp()
+    with lock:
+        n = state[i]
+        if n["otp"]:
+            return "正在等待验证码。请先完成验证。"
+        if n["busy"]:
+            return "正在建立连接，请等待登录结束。"
+        recent = now() - n["at"] < 120
+        values = [h["ms"] for h in n["hosts"]]
+    active_path = False
+    if kind(i) == "official":
+        if any(owned(i, p) for p in bound(i, links)):
+            allowed = safe_routes(i)
+            if len(allowed) != len(IPS[i]):
+                return f"网关已连接，{len(IPS[i]) - len(allowed)} 台服务器没走指定网卡。请在本机配置中检查网卡"
+            active_path = True
+    else:
+        pid = owner(i, links)
+        if pid and not owned(i, pid):
+            return "代理端口已被其他进程占用。请核对客户端和端口"
+        if pid:
+            active_path = True
+    if active_path and recent:
+        good = sum(bool(v and v > 0) for v in values)
+        if good == len(values):
+            return "本轮所有服务器均返回了 SSH 标识，连接正常。"
+        if good:
+            return f"同组已有 {good} 台可达。优先检查其余机器的 22 端口、访问权限和 SSH 服务。"
+    if active_path and kind(i) == "official":
+        return "网关和路由正常。请检查内网访问权限和 SSH 服务。"
+    if active_path and owner(i, links) in bound(i, links):
+        return "代理与网关已有连接，但整组未收到 SSH 响应。请检查代理允许列表和内网访问权限。"
+    try:
+        with socket.create_connection(GATES[i], timeout=3):
+            pass
+    except OSError:
+        return "本机有路由，但网关端口无法连接。请核对网络、网关地址和端口"
+    if active_path:
+        return "网关端口可达，代理正在监听但没有网关连接。请核对登录和认证状态。"
+    return (
+        "网关端口可达，请在 UniVPN 检查登录和验证提示"
+        if kind(i) == "official"
+        else "网关端口可达，本地代理未监听。请检查客户端路径和登录状态"
+    )
+
+
+def check_capacity(i, threshold, rows):
+    for row in rows:
+        if row["id"] != i or row.get("pending") or row.get("error"):
+            continue
+        cards = row.get("cards", "")
+        if cards.count("F") >= threshold:
+            return row["ip"], cards.count("F")
+
+
+def background(stop):
+    previous = None
+    last = now()
+    due = {}
+    while not stop.wait(4):
+        try:
+            current = (network_signature(), tuple(cfg.best(ip) for ip, _ in GATES))
+            stamp = now()
+            if previous is not None and (previous != current or stamp - last > 15):
+                network_changed()
+            previous = current
+            last = stamp
+            with lock:
+                if inventory.busy or not alerts:
+                    continue
+                if cfg.digest(cfg.groups()) != REVISION:
+                    continue
+                for i, key in enumerate(keys):
+                    threshold = alerts.get(key)
+                    if not threshold:
+                        continue
+                    if not state[i]["link"] or state[i]["busy"]:
+                        continue
+                    if stamp >= due.get(key, 0):
+                        inventory.view(state, "watch", i)
+                        due[key] = stamp + 300
+                    if inventory.busy:
+                        break
+                    rows = inventory.view(state, "poll", i)["rows"]
+                    if any(
+                        r["id"] == i and r.get("error") in ("认证失败", "主机密钥变化")
+                        for r in rows
+                    ):
+                        del alerts[key]
+                        save("alerts.json", alerts)
+                        log(i, "SSH 认证或主机密钥异常，已停止空闲提醒")
+                        notify(i, "attention")
+                        continue
+                    result = check_capacity(i, threshold, rows)
+                    if result:
+                        ip, free = result
+                        del alerts[key]
+                        save("alerts.json", alerts)
+                        log(i, f"{ip} 有 {free} 张空闲卡，已结束本次提醒")
+                        notify(i, "free")
+        except Exception as exc:
+            log(-1, "后台检查异常 · " + type(exc).__name__)
+            stop.wait(30)
+
+
+def tray_state():
+    with lock:
+        return snapshot()
+
+
+def services(stop):
+    threading.Thread(target=background, args=(stop,), daemon=True).start()
+    try:
+        tray.run(show, tray_state, api, network_changed, stop)
+    except Exception as e:
+        log(-1, "托盘启动失败 · " + type(e).__name__)
 
 
 def loop():
@@ -621,12 +779,14 @@ def api(action, body):
             return {"ok": True, "message": "已停止后台巡检，VPN 客户端独立运行"}
     if action == "configure":
         subprocess.Popen(
-            [sys.executable, "-I", "-B", ROOT / "configure.py"],
+            runtime.command("configure"),
             creationflags=cfg.CWD_FLAGS,
         )
         return {"ok": True}
     i = body.get("id")
     if action == "idle":
+        if body.get("mode") not in ("view", "refresh", "poll"):
+            raise ValueError()
         with lock:
             if cfg.digest(cfg.groups()) != REVISION:
                 raise ValueError()
@@ -652,6 +812,59 @@ def api(action, body):
         return {"ok": True}
     if type(i) != int or i not in IDS:
         return
+    if action == "diagnose":
+        return {"ok": True, "message": diagnose(i)}
+    if action == "quality":
+        days = body.get("days")
+        if days not in (1, 7) or type(days) != int:
+            raise ValueError()
+        return quality.history(quality_path, keys[i], int(now()), days)
+    if action == "alert":
+        threshold = body.get("threshold")
+        if type(threshold) != int or not 0 <= threshold <= 8:
+            raise ValueError()
+        with lock:
+            if threshold and (
+                not state[i]["inventory"]
+                or not any(h["user"] for h in GROUPS[i]["hosts"])
+            ):
+                return {"ok": False, "message": "请先启用 NPU 查询并填写 SSH 用户名"}
+            if threshold:
+                alerts[keys[i]] = threshold
+            else:
+                alerts.pop(keys[i], None)
+            save("alerts.json", alerts)
+            return {
+                "ok": True,
+                "message": "已开启后台查询，命中一次后停止"
+                if threshold
+                else "已停止后台查询",
+            }
+    if action == "ssh":
+        j = body.get("host")
+        if (
+            type(j) != int
+            or (i, j) not in aliases
+            or cfg.digest(cfg.groups()) != REVISION
+        ):
+            return {"ok": False, "message": "请核对 SSH 用户名及配置"}
+        with lock:
+            n = state[i]
+            if (
+                not n["link"]
+                or n["busy"]
+                or (n["hosts"][j]["ms"] or 0) <= 0
+                or now() - n["at"] > 120
+            ):
+                return {"ok": False, "message": "SSH 尚未就绪，请立即检测"}
+        try:
+            sshbridge.terminal(aliases[i, j])
+        except (ValueError, OSError) as exc:
+            return {
+                "ok": False,
+                "message": str(exc) if isinstance(exc, ValueError) else "无法启动 SSH",
+            }
+        return {"ok": True, "message": "已请求打开 SSH 终端"}
     if action == "toggle":
         with lock:
             settings["auto"][i] = state[i]["auto"] = not state[i]["auto"]
@@ -779,6 +992,13 @@ def main():
     (DATA / "access.dpapi").write_text(cfg.seal(token.encode(), "panel"), "ascii")
     (DATA / "pid").write_text(str(os.getpid()))
     log(-1, "后台巡检已启动")
+    try:
+        aliases.update(sshbridge.generate(GROUPS))
+    except (OSError, ValueError):
+        log(-1, "生成 SSH 配置失败，请检查安装路径和写入权限")
+    service_stop = threading.Event()
+    service = threading.Thread(target=services, args=(service_stop,), daemon=True)
+    service.start()
     scanner = threading.Thread(target=loop, daemon=True)
     scanner.start()
     checked = 0
@@ -807,7 +1027,12 @@ def main():
     srv.service_actions = check_worker
     if "--silent" not in sys.argv:
         show()
-    srv.serve_forever()
+    try:
+        srv.serve_forever()
+    finally:
+        service_stop.set()
+        service.join(timeout=1)
+        srv.server_close()
 
 
 if __name__ == "__main__":

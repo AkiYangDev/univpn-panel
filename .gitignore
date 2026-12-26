@@ -29,3 +29,10 @@
 !/.gitattributes
 !/docs/guide.md
 !/tests/ui.cjs
+!/runtime.py
+!/launcher.py
+!/ServerVPN.spec
+!/sshbridge.py
+!/tray.py
+!/quality.py
+!/sharing.py

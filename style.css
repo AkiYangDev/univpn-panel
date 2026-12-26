@@ -995,3 +995,128 @@ html {
     font-size: 14px;
   }
 }
+.tools,
+.sshCell {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.tools {
+  align-items: flex-start;
+}
+.tools details {
+  flex: 1;
+  min-width: 0;
+}
+.diagnose,
+.terminal {
+  font-size: 13px;
+  color: var(--muted);
+  flex: none;
+}
+.terminal {
+  width: 28px;
+}
+.terminal:hover {
+  background: var(--wash);
+}
+.sshCell .alias {
+  max-width: calc(100% - 40px);
+}
+.watchCards {
+  margin-left: auto;
+  font-size: 13px;
+  padding: 3px 6px;
+}
+.watchCards:has(option:checked:not([value='0'])) {
+  color: var(--accent);
+}
+.watchCards + .localRefresh {
+  margin-left: 0;
+}
+.quality {
+  border-block: 1px solid var(--rule);
+  padding: 18px 0;
+  margin-bottom: 24px;
+}
+.quality h2 {
+  font-size: 17px;
+}
+.quality select {
+  max-width: 35%;
+  font-size: 13px;
+}
+#period {
+  margin-left: 8px;
+}
+#chart {
+  display: grid;
+  grid-template-columns: repeat(24, 1fr);
+  gap: 4px;
+  margin: 14px 0;
+}
+#chart button {
+  height: 78px;
+  border-radius: 2px;
+  background: var(--wash);
+  border-bottom: 3px solid transparent;
+}
+#chart .interrupted {
+  border-color: var(--error);
+}
+#chart svg {
+  width: 100%;
+  height: 100%;
+  transform: scaleY(-1);
+  fill: #8582d8;
+  stroke: none;
+}
+#chart button:hover svg,
+#chart button:focus svg {
+  fill: var(--accent);
+}
+#metrics,
+#detail,
+#restored,
+.quality summary {
+  font-size: 13px;
+  color: var(--muted);
+  white-space: pre-line;
+}
+#metrics,
+.quality summary {
+  margin-top: 10px;
+}
+.quality summary {
+  justify-content: start;
+  color: var(--accent);
+}
+.quality summary:before {
+  content: '+';
+}
+.quality details[open] summary:before {
+  content: '−';
+}
+@media (max-width: 950px) {
+  .tools,
+  .sshCell {
+    gap: 3px;
+  }
+  .tools summary {
+    font-size: 12px;
+  }
+  .sshCell .alias {
+    max-width: calc(100% - 32px);
+  }
+}
+
+.sshCell {
+  justify-content: space-between;
+  padding-right: clamp(5px, 2vw, 32px);
+}
+@media (max-width: 960px) {
+  .sshCell {
+    padding-right: 3px;
+  }
+}

@@ -62,6 +62,20 @@ const path = require('node:path');
             events: [{ at: stamp, msg: '全部可达', title: '实验室' }],
           },
         });
+      if (u.pathname === '/quality')
+        return r.fulfill({
+          json: {
+            buckets: Array.from({ length: 24 }, (_, j) => ({
+              at: stamp - j * 3600,
+              ms: 30,
+              count: 20,
+              down: 0,
+            })),
+            incidents: 0,
+            restored: [],
+          },
+        });
+      if (u.pathname === '/diagnose') return r.fulfill({ json: { ok: true, message: '测试完成' } });
       if (u.pathname === '/idle')
         return r.fulfill({
           json: {
@@ -118,6 +132,11 @@ const path = require('node:path');
     await pg.click('#r0 summary');
     await pg.evaluate(() => refresh());
     assert.ok(await pg.locator('#r0').evaluate((x) => x.open));
+    await pg.locator('.terminal').first().click();
+    await pg.click('#dismiss');
+    await pg.locator('.diagnose').first().click();
+    await pg.waitForSelector('#explain:text("测试完成")');
+    await pg.click('#dismiss');
     await pg.click('#capacity');
     await pg.waitForSelector('.machine');
     assert.equal(await pg.locator('.machine').count(), 14);
@@ -125,7 +144,12 @@ const path = require('node:path');
       await pg.screenshot({ path: 'docs/inventory.png', fullPage: true });
     await pg.click('#only');
     assert.equal(await pg.locator('.machine').count(), 3);
+    assert.equal(await pg.locator('.watchCards').count(), 3);
     await pg.click('#timeline');
+    await pg.waitForSelector('#chart button');
+    assert.equal(await pg.locator('#chart button').count(), 24);
+    await pg.selectOption('#period', '7');
+    await pg.waitForSelector('#metrics:text("7 小时")');
     await pg.selectOption('#eventFilter', { label: '实验室' });
     await pg.click('#network');
     await pg.fill('#find', 'research');

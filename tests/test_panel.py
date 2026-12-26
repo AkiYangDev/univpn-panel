@@ -441,3 +441,122 @@ class Cases(unittest.TestCase):
         self.assertIsNone(inv.view([n], "refresh", -1))
         n["link"] = False
         self.assertNotIn("cards", inv.view([n], "poll")["rows"][0])
+
+
+class DesktopFeatures(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(
+            patch.object(panel, "state", [panel.node(i) for i in panel.IDS])
+        )
+        self.enterContext(patch.object(panel, "alerts", {}))
+
+    def test_team_template(self):
+        import sharing
+
+        g = fixture("uvpn")
+        g["hosts"][0]["secret"] = "example"
+        data = sharing.export_group(g)
+        self.assertEqual(sharing.draft(data), "198.51.100.1 node-1")
+        for forbidden in ["secret", "user", "port", "pin", "exe", "adapter", "profile"]:
+            self.assertNotIn(forbidden, json.dumps(data))
+        with self.assertRaises(ValueError):
+            sharing.draft(dict(data, exe="anything"))
+
+    def test_generated_config(self):
+        import sshbridge
+
+        a, b = fixture("uvpn", 1), fixture("unispoke", 2)
+        b["hosts"][0]["alias"] = a["hosts"][0]["alias"]
+        aliases = sshbridge.generate([a, b])
+        self.assertNotEqual(aliases[0, 0], aliases[1, 0])
+        text = (cfg.DATA / "ssh_config").read_text()
+        self.assertIn("ProxyCommand", text)
+        self.assertNotIn(a["secret"], text)
+        a["hosts"][0]["user"] = "bad\nInclude other"
+        self.assertFalse(sshbridge.generate([a]))
+
+    def test_ssh_launch_guards(self):
+        with (
+            patch.object(panel, "aliases", {(0, 0): "vpn-node"}),
+            patch.object(panel.sshbridge, "terminal") as launch,
+        ):
+            self.assertFalse(panel.api("ssh", dict(id=0, host=0))["ok"])
+            panel.state[0].update(link=True, at=panel.now())
+            panel.state[0]["hosts"][0]["ms"] = 13
+            for j in (-1, True, "0"):
+                self.assertFalse(panel.api("ssh", dict(id=0, host=j))["ok"])
+            self.assertTrue(panel.api("ssh", dict(id=0, host=0))["ok"])
+            launch.assert_called_once_with("vpn-node")
+
+    def test_history(self):
+        import quality
+
+        path = cfg.DATA / "trial.db"
+        t = 2000000
+        quality.store(path, "one", t - 90000, [100], 0)
+        quality.store(path, "one", t - 50, [None, -1], 0)
+        quality.store(path, "one", t, [30, 10], t - 50)
+        day = quality.history(path, "one", t, 1)
+        self.assertEqual(day["restored"], [[t, 50]])
+        self.assertEqual(day["incidents"], 1)
+        self.assertEqual(day["buckets"][-1]["ms"], 20)
+        self.assertEqual(
+            sum(b["count"] for b in quality.history(path, "one", t, 7)["buckets"]), 3
+        )
+        self.assertEqual(sum(b["count"] for b in day["buckets"]), 2)
+
+    def test_watch_once(self):
+        with patch.object(panel, "save"):
+            self.assertTrue(panel.api("alert", dict(id=1, threshold=4))["ok"])
+            self.assertEqual(panel.snapshot()[1]["threshold"], 4)
+            self.assertTrue(panel.api("alert", dict(id=1, threshold=0))["ok"])
+            self.assertFalse(panel.alerts)
+        rows = [dict(id=1, ip="192.0.2.8", cards="FFFFBBBB")]
+        self.assertIsNone(panel.check_capacity(1, 5, rows))
+        self.assertEqual(panel.check_capacity(1, 4, rows), ("192.0.2.8", 4))
+        rows[0]["pending"] = True
+        self.assertIsNone(panel.check_capacity(1, 4, rows))
+        self.assertRaises(ValueError, panel.api, "idle", dict(mode="watch"))
+
+    def test_resume(self):
+        with (
+            patch.object(panel, "requests", set()),
+            patch.object(panel, "wake") as wake,
+        ):
+            panel.network_changed()
+            self.assertEqual(panel.requests, set(panel.IDS))
+            wake.set.assert_called_once()
+
+    def test_diagnostics(self):
+        with patch.object(panel, "network_signature", return_value=()):
+            self.assertIn("IPv4", panel.diagnose(1))
+        with (
+            patch.object(panel, "network_signature", return_value=("local",)),
+            patch.object(panel.cfg, "best", return_value=3),
+            patch.object(panel, "tcp", return_value=[]),
+            patch.object(panel, "owner", return_value=88),
+            patch.object(panel, "owned", return_value=False),
+        ):
+            self.assertIn("占用", panel.diagnose(1))
+
+    def test_tray_recovery(self):
+        import tray
+
+        with (
+            patch.object(tray.gui, "WNDCLASS"),
+            patch.object(tray.gui, "TrackPopupMenu", return_value=10),
+            patch.object(tray.gui, "SetForegroundWindow"),
+            patch.object(tray.gui, "GetCursorPos", return_value=(0, 0)),
+            patch.object(tray.gui, "PostMessage"),
+            patch.object(tray.gui, "CreateWindow", return_value=10),
+            patch.object(tray.gui, "RegisterClass", return_value=6) as register,
+            patch.object(tray.gui, "UnregisterClass"),
+            patch.object(tray.gui, "DestroyWindow"),
+            patch.object(tray.gui, "Shell_NotifyIcon"),
+        ):
+            action = Mock(return_value={"ok": True})
+            stop = Mock()
+            tray.run(Mock(), panel.tray_state, action, Mock(), stop)
+            callback = register.call_args.args[0].lpfnWndProc[tray.c.WM_APP + 8]
+            callback(10, 0, 0, tray.c.WM_RBUTTONUP)
+            action.assert_called_once_with("connect", {"id": 0})
