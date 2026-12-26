@@ -1,10 +1,12 @@
 # 服务器 VPN
 
-有时 UniVPN 显示已连接，SSH 却一直超时。把同一网关下的机器放在一起看，就能分清是某一台连不上，还是整组都不通。
+在 Windows 上**同时连接多个 VPN 网关**，每个网关都可以单独开启**断线自动重连**。
 
-面板在 Windows 上运行，每分钟检查一次 VPN 和 SSH。掉线后可以[自动重连](#断线后会怎样)。
+比如，研究区的机器正在跑实验，这时要去验证区查日志。研究区继续用官方 UniVPN，验证区走独立的 SOCKS5 代理，两边的 SSH 终端可以同时开着，不用来回切 VPN。
 
-[下载 Windows 版 ZIP](https://github.com/AkiYangDev/univpn-panel/releases/latest/download/UniVPN-Panel-Windows-x64.zip) · [安装和配置](#首次配置) · [更新记录](https://github.com/AkiYangDev/univpn-panel/releases)
+面板每分钟检查一次各组服务器的 SSH 响应。打开「自动维护」后，连续三轮整组都不通，面板才会尝试恢复这一组的连接。网关要求二次验证时，仍需要你输入验证码。
+
+[下载 Windows 版 ZIP](https://github.com/AkiYangDev/univpn-panel/releases/latest/download/UniVPN-Panel-Windows-x64.zip) · [首次配置](#首次配置) · [同时连接多个网关](docs/guide.md#多个网关) · [自动重连](#断线后会怎样) · [更新记录](https://github.com/AkiYangDev/univpn-panel/releases)
 
 ![三个 VPN 网关下的服务器和 SSH 响应时间，图中均为示例数据](docs/overview.png)
 
@@ -41,11 +43,13 @@
 
 ## 断线后会怎样
 
-平时关掉网页就行，后台会继续检查。自动维护默认关闭，每个网关单独设置。
+在「连接状态」里，打开需要重连的网关旁边的「自动维护」。默认关闭。关掉网页后，后台会继续检查。
 
 - 只有个别机器超时，面板会标出这些机器，保留 VPN 连接。
-- 连续三轮整组都不通，面板才会尝试恢复。官方 UniVPN 仍然在线，或代理还有人在用时，面板会保留现有会话。
+- 即使整组都不通，只要官方 UniVPN 仍在线，或代理还有活动连接，面板就会保留现有会话。
 - 网关要求二次验证时，需要你本人输入验证码。遇到证书弹窗或登录结果不明，自动登录会暂停，原因可以在「连接记录」里查到。
+
+VPN 恢复后，已经断开的 SSH 终端仍需重新登录。
 
 ## 机器空闲
 
