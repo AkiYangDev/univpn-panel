@@ -29,12 +29,12 @@ async function api(name, body = {}) {
       signal: AbortSignal.timeout(['open', 'diagnose'].includes(name) ? 24000 : 6000),
     });
   } catch {
-    throw Error('无法连接本机面板，请用桌面快捷方式或 start.cmd 重新打开。');
+    throw Error('无法连接本机面板，请重新打开服务器 VPN。');
   }
   if (!r.ok)
     throw Error(
       r.status === 403
-        ? '本次访问已失效，请用桌面快捷方式重新打开。'
+        ? '本次访问已失效，请从托盘或桌面重新打开服务器 VPN。'
         : '后台连接中断，请重新打开桌面快捷方式。',
     );
   return r.json();
@@ -264,11 +264,13 @@ function serverList(nodes) {
   const sig = JSON.stringify([rows, order, limit, problems, q]);
   if ($('servers').dataset.key !== sig) {
     const focused = document.activeElement;
-    const selector = focused.dataset.ip
-      ? '[data-ip="' + focused.dataset.ip + '"]'
-      : focused.dataset.alias
-        ? '[data-alias="' + CSS.escape(focused.dataset.alias) + '"]'
-        : null;
+    const selector = focused.hasAttribute('data-terminal')
+      ? '[data-terminal="' + focused.dataset.terminal + '"][data-host="' + focused.dataset.host + '"]'
+      : focused.dataset.ip
+        ? '[data-ip="' + focused.dataset.ip + '"]'
+        : focused.dataset.alias
+          ? '[data-alias="' + CSS.escape(focused.dataset.alias) + '"]'
+          : null;
     $('servers').innerHTML =
       html ||
       '<p class="empty">' +
@@ -342,6 +344,12 @@ function render(d) {
   if (view === 'timeline') loadQuality();
   if (idleView) paintIdle();
   const modal = $('otp');
+  $('pendingCode').hidden = !otp;
+  if (otp) {
+    $('pendingCode').textContent =
+      otp.name + ' 等待验证 · 剩余 ' + Math.max(0, otp.expiry - d.clock) + ' 秒　输入验证码';
+    $('pendingCode').onclick = () => promptCode(otp);
+  }
   const current = nodes.find(
     (n) => n.otp && String(n.id) === modal.dataset.target && String(n.expiry) === modal.dataset.expiry,
   );
@@ -350,7 +358,6 @@ function render(d) {
   if (current) $('ttl').textContent = '剩余 ' + Math.max(0, current.expiry - d.clock) + ' 秒';
 }
 function promptCode(n) {
-  changeView('network');
   $('otp').dataset.target = n.id;
   $('otp').dataset.expiry = n.expiry;
   $('code').value = '';
@@ -433,16 +440,19 @@ async function refresh() {
   try {
     const data = await api('state');
     if (stopped) return;
+    const firstState = !latest;
     latest = data;
     render(data);
+    if (firstState && idleView && !idleBusy) loadIdle('view');
     $('warn').hidden = true;
     for (const id of ['connections', 'inventory', 'history', 'scan']) $(id).inert = false;
   } catch (e) {
     if (stopped) return;
+    $('pendingCode').hidden = true;
     if ($('otp').open) $('otp').close();
     for (const id of ['connections', 'inventory', 'history', 'scan']) $(id).inert = true;
     $('stamp').textContent = '';
-    $('warn').textContent = e.message + ' 下方为上次结果。';
+    $('warn').textContent = e.message + (latest ? ' 下方为上次结果。' : '');
     $('warn').hidden = false;
     $('live').dataset.mode = 'warn';
     $('live').textContent = '后台不可达';
@@ -496,10 +506,15 @@ $('expand').onclick = () => {
   if (latest) render(latest);
 };
 $('otp').onclose = () => {
-  hiddenOTP = $('otp').dataset.target + '-' + $('otp').dataset.expiry;
-  $('code').value = '';
+  if (!$('otp').open) $('code').value = '';
 };
-$('later').onclick = () => $('otp').close();
+function deferCode() {
+  hiddenOTP = $('otp').dataset.target + '-' + $('otp').dataset.expiry;
+  $('otp').close();
+}
+$('otp').oncancel = deferCode;
+$('later').onclick = deferCode;
+$('code').oninput = () => ($('codeError').hidden = true);
 $('send').onclick = async () => {
   const code = $('code').value.trim();
   if (!/^\d{4,8}$/.test(code)) {
@@ -508,7 +523,7 @@ $('send').onclick = async () => {
     return;
   }
   $('code').value = '';
-  $('otp').close();
+  deferCode();
   await act('otp', {
     id: Number($('otp').dataset.target),
     expiry: Number($('otp').dataset.expiry),
@@ -537,8 +552,9 @@ function criteria() {
   };
 }
 function eligibleCards(r, rule) {
-  if (r.pending || r.error || !r.cards) return [];
+  if (r.pending || r.error || !r.cards || !$('hbm').validity.valid) return [];
   const frames = r.frames || [[r.at, r.cards, (r.devices || []).map((m) => m.free)]];
+  if (!frames.length) return [];
   const start = frames.at(-1)[0] - rule.minutes * 60;
   const index = frames.findLastIndex((f) => f[0] <= start);
   if (index < 0) return [];
@@ -551,7 +567,7 @@ function eligibleCards(r, rule) {
 function describe(r) {
   const chips = Array.from(r.cards || '????????');
   const free = chips.filter((x) => x === 'F').length;
-  const all = free === 8;
+  const all = free === 8 && !r.error;
   const alert = chips.includes('!');
   const unknown = chips.includes('?');
   const label = r.pending
@@ -684,15 +700,86 @@ function deviceRow(r) {
     (r.host || r.devices ? resources(r) : '')
   );
 }
+const blockedReasons = ['认证失败', '主机密钥变化', '未核对密钥'];
+let sampleError = '';
+function showSampleNote(rows, rule) {
+  const note = $('sampleNote');
+  const blocked = rows.filter((r) => blockedReasons.includes(r.error)).length;
+  const expired = rows.filter((r) => !r.pending && ['已过期', '未采集'].includes(r.error)).length;
+  const collecting = rows.filter(
+    (r) =>
+      !r.pending &&
+      !r.error &&
+      r.frames?.length &&
+      r.frames.at(-1)[0] - r.frames[0][0] < rule.minutes * 60,
+  ).length;
+  note.replaceChildren();
+  function action(label, handler) {
+    const button = document.createElement('button');
+    button.textContent = label;
+    button.onclick = handler;
+    note.append(button);
+  }
+  note.classList.toggle('problem', !!sampleError || !$('hbm').validity.valid);
+  if (sampleError) {
+    note.append(sampleError);
+    action('重新查询', () => loadIdle('view'));
+  } else if (!$('hbm').validity.valid) {
+    note.append('每卡剩余显存请填写 0 到 1024 之间的整数。');
+  } else {
+    if (blocked) {
+      note.append(blocked + ' 台机器已暂停自动查询。请核对 SSH 登录信息和主机密钥，确认后手动刷新。');
+      action('查看处理方法', () =>
+        explain(
+          '恢复资源查询',
+          '认证失败时，请在「管理本机配置」核对用户名、密钥或 SSH 密码。未核对密钥或密钥变化时，先向管理员确认主机指纹，再用本机 OpenSSH 核对连接。修复后点该环境的刷新按钮。',
+        ),
+      );
+    }
+    if (expired) note.append(expired + ' 台机器需要重新采集，请点「刷新空闲」。');
+    if (collecting)
+      note.append(
+        collecting +
+          ' 台机器的采样时间还不足 ' +
+          rule.minutes +
+          ' 分钟。' +
+          ($('monitor').checked ? '' : '可开启「每分钟采集」或设置后台提醒。'),
+      );
+  }
+  note.hidden = !note.childNodes.length;
+}
+$('resetFilters').onclick = () => {
+  $('duration').value = '0';
+  $('hbm').value = '0';
+  $('minCards').value = '1';
+  $('filterMatch').checked = false;
+  filterFree = false;
+  $('only').setAttribute('aria-pressed', 'false');
+  paintIdle();
+};
 function paintIdle() {
   if (!snapshot || !latest) return;
+  // A new connection check can invalidate the resource view before its next poll.
+  const reachable = latest.nodes.map((n) => new Set(n.hosts.filter((h) => h.ms > 0).map((h) => h.ip)));
+  snapshot.rows = snapshot.rows.map((r) => {
+    if (r.error || r.pending || !r.at) return r;
+    const node = latest.nodes[r.id];
+    if (!node?.link || node.busy || !reachable[r.id].has(r.ip))
+      return { id: r.id, ip: r.ip, alias: r.alias, error: 'SSH 未就绪' };
+    if (latest.clock - r.at >= (snapshot.ttl || 300) || latest.clock - node.at > 150)
+      return { id: r.id, ip: r.ip, alias: r.alias, error: '已过期' };
+    return r;
+  });
   const signature = JSON.stringify([
+    sampleError,
+    $('monitor').checked,
+    $('hbm').validity.valid,
     snapshot.rows,
     criteria(),
     $('filterMatch').checked,
     filterFree,
     snapshot.busy,
-    latest.nodes.map((n) => n.watch),
+    latest.nodes.map((n) => [n.inventory, n.watch, n.threshold]),
   ]);
   if (signature === lastPaint) return;
   lastPaint = signature;
@@ -704,12 +791,21 @@ function paintIdle() {
     el.hidden = disabled;
   $('scan').disabled = disabled || snapshot.busy;
   if (disabled) {
+    $('sampleNote').hidden = true;
     $('freeCount').textContent = '机器空闲';
     $('pools').replaceChildren();
     return;
   }
   const rule = criteria();
-  const matchCount = rows.filter((r) => r.matches.length >= rule.count).length;
+  const matchCount = rows.filter((r) => (!filterFree || r.all) && r.matches.length >= rule.count).length;
+  $('resetFilters').hidden =
+    !filterFree &&
+    !$('filterMatch').checked &&
+    !rule.minutes &&
+    rule.count === 1 &&
+    !rule.minimum &&
+    $('hbm').validity.valid;
+  showSampleNote(rows, rule);
   $('matchCount').textContent = matchCount + ' 台符合';
   const ready = rows.filter((r) => r.all).length;
   const waiting = rows.filter((r) => r.pending).length;
@@ -722,10 +818,18 @@ function paintIdle() {
     : unknown
       ? unknown + ' 台未确认'
       : '物理卡 ID';
+  if (sampleError) {
+    $('scan').classList.remove('working');
+    $('freeCount').textContent = '暂无采集结果';
+    $('freeStats').textContent = $('matchCount').textContent = $('progress').textContent = '';
+    $('pools').replaceChildren();
+    return;
+  }
   const html = latest.nodes
     .filter((n) => n.inventory !== false)
     .map(({ name: title, id: i }) => {
       let list = rows.filter((r) => r.id === i);
+      const groupPending = list.some((r) => r.pending);
       const free = list.filter((r) => r.all).length,
         total = list.length;
       if ($('filterMatch').checked) list = list.filter((r) => r.matches.length >= rule.count);
@@ -777,38 +881,58 @@ function paintIdle() {
         '</button></div>' +
         (list.map(deviceRow).join('') ||
           '<p class="empty">' +
-            (waiting ? '等待采集结果' : '暂无匹配的机器。连续空闲需要多次采样，可开启「每分钟采集」。') +
+            (groupPending
+              ? '等待采集结果'
+              : filterFree
+                ? '暂无整机空闲的服务器符合条件'
+                : '该环境暂无符合条件的机器') +
             '</p>') +
         '</article>'
       );
     })
     .join('');
+  const focused = document.activeElement.closest(
+    '#pools [data-watch],#pools [data-group],#pools .resource',
+  );
+  const attr =
+    focused && ['data-watch', 'data-group', 'data-machine'].find((k) => focused.hasAttribute(k));
   $('pools').innerHTML = html;
+  if (attr)
+    $('pools')
+      .querySelector(
+        '[' +
+          attr +
+          '="' +
+          CSS.escape(focused.getAttribute(attr)) +
+          '"]' +
+          (attr === 'data-machine' ? ' summary' : ''),
+      )
+      ?.focus({ preventScroll: true });
   $('scan').disabled = snapshot.busy;
   $('scan').classList.toggle('working', snapshot.busy);
 }
 async function loadIdle(mode, id = null) {
-  if (stopped || !idleView || document.hidden || idleBusy) return;
-  if (!latest) {
-    await refresh();
-    if (!latest || !idleView) return;
+  if (stopped || !idleView || document.hidden) return;
+  if (idleBusy) {
+    if (mode === 'refresh') toast('正在读取资源状态，请稍候');
+    return;
   }
+  if (!latest) return refresh();
   idleBusy = true;
   clearTimeout(timer);
   try {
     const data = await api('idle', { mode, id });
-    if (mode === 'refresh' && !data.busy) toast('已保留近期结果，未发起新查询');
-    if ($('monitor').checked && data.rows.some((r) => ['认证失败', '主机密钥变化'].includes(r.error))) {
-      $('monitor').checked = false;
-      toast('检测到认证或主机密钥异常，已关闭每分钟采集');
-    }
+    if (mode === 'refresh' && !data.busy) toast('暂无可刷新的机器，请检查连接或等上次查询满 60 秒再试');
+    sampleError = '';
     snapshot = data;
     if (idleView) paintIdle();
   } catch (e) {
-    toast(e.message);
+    sampleError = '采集失败，已隐藏上次结果。' + e.message;
+    snapshot = { busy: false, rows: [] };
+    if (idleView) paintIdle();
   } finally {
     idleBusy = false;
-    if (idleView && !document.hidden)
+    if (!stopped && idleView && !document.hidden)
       timer = setTimeout(
         () => loadIdle($('monitor').checked && !snapshot?.busy ? 'monitor' : 'poll'),
         snapshot?.busy ? 1100 : 15000,
@@ -864,7 +988,7 @@ document.addEventListener('visibilitychange', () => {
   clearTimeout(nextState);
   if (!document.hidden) {
     statusTick();
-    if (idleView) loadIdle('poll');
+    if (idleView) loadIdle($('monitor').checked ? 'monitor' : 'poll');
   }
 });
 statusTick();
@@ -880,6 +1004,7 @@ $('stop').onclick = async () => {
     clearTimeout(timer);
     clearTimeout(nextState);
     sessionStorage.removeItem('access');
+    $('pendingCode').hidden = true;
     $('warn').textContent = result.message + '。可以关闭此页。';
     $('warn').hidden = false;
     $('connections').hidden = true;
@@ -904,6 +1029,10 @@ $('pools').onchange = async (e) => {
   const id = Number(el.dataset.watch),
     threshold = Number(el.value);
   const previous = latest.nodes[id].threshold || 0;
+  if (threshold && !$('hbm').reportValidity()) {
+    el.value = previous;
+    return;
+  }
   const { minutes, minimum } = criteria();
   if (
     threshold &&
@@ -1023,4 +1152,5 @@ $('monitor').onchange = () => {
       $('monitor').checked = false;
     else loadIdle('monitor');
   }
+  paintIdle();
 };

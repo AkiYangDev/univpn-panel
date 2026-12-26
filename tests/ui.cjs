@@ -43,6 +43,7 @@ const path = require('node:path');
     nodes[1].phase = '部分可达';
     let requests = [],
       errors = [],
+      idleFailed = false,
       offline = false;
     pg.setDefaultTimeout(4000);
     pg.on('pageerror', (e) => errors.push(e.message));
@@ -76,6 +77,7 @@ const path = require('node:path');
           },
         });
       if (u.pathname === '/diagnose') return r.fulfill({ json: { ok: true, message: '测试完成' } });
+      if (u.pathname === '/idle' && idleFailed) return r.fulfill({ status: 500, json: {} });
       if (u.pathname === '/idle')
         return r.fulfill({
           json: {
@@ -89,6 +91,15 @@ const path = require('node:path');
                         ...h,
                         id: n.id,
                         at: stamp,
+                        frames: [
+                          [
+                            stamp,
+                            ['FFFFFFFF', 'BBBBBBBB', 'BBBFFFFF', 'FFFFFFBB', 'BBBBBBBB', 'FFFFFFFF'][
+                              (j + n.id) % 6
+                            ],
+                            Array(8).fill(61440),
+                          ],
+                        ],
                         host: { cpu: 12 + j, ram: [40960, 524288], disk: [524288, 163840, 360448] },
                         devices: Array.from({ length: 8 }, (_, k) => ({
                           util: 0,
@@ -155,6 +166,7 @@ const path = require('node:path');
     assert.equal(await pg.locator('.resource[open] tbody tr').count(), 8);
     await pg.locator('.resource summary').first().click();
     await pg.selectOption('#duration', '10');
+    await pg.waitForSelector('#sampleNote:text("采样时间还不足")');
     await pg.check('#filterMatch');
     assert.equal(await pg.locator('.machine').count(), 0);
     await pg.selectOption('#duration', '0');
@@ -167,6 +179,49 @@ const path = require('node:path');
     await pg.click('#only');
     assert.equal(await pg.locator('.machine').count(), 3);
     assert.equal(await pg.locator('.watchCards').count(), 3);
+    await pg.click('#resetFilters');
+    assert.equal(await pg.locator('.machine').count(), 14);
+    assert.equal(await pg.locator('#only').getAttribute('aria-pressed'), 'false');
+    await pg.fill('#hbm', '1025');
+    await pg.waitForSelector('#sampleNote:text("整数")');
+    await pg.click('#resetFilters');
+    await pg.evaluate(() => {
+      latest.nodes[0].link = false;
+      paintIdle();
+    });
+    assert.equal(await pg.locator('#pools article').first().locator('.resource').count(), 0);
+    await pg.evaluate(() => {
+      latest.nodes[0].link = true;
+      paintIdle();
+    });
+    assert.equal(await pg.locator('#pools article').first().locator('.resource').count(), 0);
+    idleFailed = true;
+    await pg.evaluate(() => loadIdle('refresh'));
+    await pg.waitForSelector('#sampleNote:text("采集失败")');
+    assert.equal(await pg.locator('.machine').count(), 0);
+    idleFailed = false;
+    await pg.click('#sampleNote button');
+    await pg.waitForSelector('.machine');
+    await pg.evaluate(() => {
+      const next = structuredClone(latest);
+      Object.assign(next.nodes[1], { otp: true, busy: true, expiry: next.clock + 40 });
+      render(next);
+    });
+    await pg.waitForSelector('#otp');
+    await pg.click('#later');
+    assert.ok(await pg.locator('#inventory').isVisible());
+    await pg.click('#pendingCode');
+    await pg.waitForSelector('#otp');
+    await pg.keyboard.press('Escape');
+    await pg.waitForSelector('#otp', { state: 'hidden' });
+    await pg.evaluate(() => refresh());
+    for (const width of [768, 1024, 1440]) {
+      await pg.setViewportSize({ width, height: 754 });
+      assert.ok(
+        await pg.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
+        'inventory overflow at ' + width,
+      );
+    }
     await pg.click('#timeline');
     await pg.waitForSelector('#chart button');
     assert.equal(await pg.locator('#chart button').count(), 24);

@@ -9,7 +9,7 @@ from functools import partial
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
-from idle import Inventory
+from idle import BLOCKED, Inventory
 import reliability as health
 
 import profiles as cfg
@@ -94,6 +94,7 @@ def rule(value):
     return dict(threshold=count, minutes=minutes, minimum=minimum)
 
 
+alert_due = {}
 alerts = {
     k: rule(v)
     for k, v in load("alerts.json", {}).items()
@@ -719,7 +720,6 @@ def check_capacity(i, threshold, rows):
 def background(stop):
     previous = None
     last = now()
-    due = {}
     while not stop.wait(4):
         try:
             current = (network_signature(), tuple(cfg.best(ip) for ip, _ in GATES))
@@ -739,14 +739,14 @@ def background(stop):
                         continue
                     if not state[i]["link"] or state[i]["busy"]:
                         continue
-                    if stamp >= due.get(key, 0):
+                    if stamp >= alert_due.get(key, 0):
                         inventory.view(state, "watch", i)
-                        due[key] = stamp + 300
+                        alert_due[key] = stamp + 300
                     if inventory.busy:
                         break
                     rows = inventory.view(state, "poll", i)["rows"]
                     if any(
-                        r["id"] == i and r.get("error") in ("认证失败", "主机密钥变化")
+                        r["id"] == i and r.get("error") in BLOCKED
                         for r in rows
                     ):
                         del alerts[key]
@@ -861,6 +861,7 @@ def api(action, body):
                 or not any(h["user"] for h in GROUPS[i]["hosts"])
             ):
                 return {"ok": False, "message": "请先启用 NPU 查询并填写 SSH 用户名"}
+            alert_due.pop(keys[i], None)
             if threshold:
                 alerts[keys[i]] = selection
             else:

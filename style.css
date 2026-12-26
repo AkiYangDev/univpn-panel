@@ -389,6 +389,16 @@ details[open] summary svg {
   line-height: 1.7;
 }
 .note,
+#pendingCode {
+  color: var(--accent);
+  margin: 12px 0;
+  padding: 8px 12px;
+  background: var(--wash);
+  border-radius: 6px;
+}
+#pendingCode:hover {
+  text-decoration: underline;
+}
 #warn {
   font-size: 13px;
   color: #944924;
@@ -1211,4 +1221,30 @@ input[type='checkbox'] {
 }
 .pooltop {
   flex-wrap: wrap;
+}
+
+#resetFilters,
+#sampleNote button {
+  color: var(--accent);
+  font-size: 13px;
+  padding: 2px;
+}
+#sampleNote {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 3px 12px;
+  margin: -5px 0 15px;
+  font-size: 13px;
+  color: var(--muted);
+}
+#sampleNote.problem {
+  color: var(--error);
+}
+#resetFilters:hover,
+#sampleNote button:hover {
+  text-decoration: underline;
+}
+#hbm:invalid {
+  border-color: var(--error);
 }

@@ -59,6 +59,7 @@
     </header>
     <main class="wrap">
       <div id="warn" role="alert" hidden></div>
+      <button id="pendingCode" hidden></button>
       <section id="connections">
         <aside>
           <div class="section-title">
@@ -134,9 +135,11 @@
           >
           <label>每卡剩余 <input id="hbm" type="number" min="0" max="1024" value="0" /> GiB</label>
           <label><input type="checkbox" id="filterMatch" /> 仅看符合</label>
-          <b id="matchCount"></b>
+          <b id="matchCount" role="status"></b>
+          <button id="resetFilters" hidden>重置筛选</button>
           <label class="monitoring"><input type="checkbox" id="monitor" /> 每分钟采集</label>
         </div>
+        <div id="sampleNote" hidden role="status"></div>
         <div class="key">
           <span id="progress"></span><span class="F">空闲</span><span class="B">占用</span
           ><span class="alarm">告警</span><span class="unknown">未知</span>

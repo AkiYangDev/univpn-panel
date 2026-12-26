@@ -507,7 +507,9 @@ class DesktopFeatures(unittest.TestCase):
 
     def test_watch_once(self):
         with patch.object(panel, "save"):
+            panel.alert_due[panel.keys[1]] = time.time() + 300
             self.assertTrue(panel.api("alert", dict(id=1, threshold=4))["ok"])
+            self.assertNotIn(panel.keys[1], panel.alert_due)
             self.assertEqual(panel.snapshot()[1]["threshold"], 4)
             self.assertTrue(panel.api("alert", dict(id=1, threshold=0))["ok"])
             self.assertFalse(panel.alerts)
@@ -651,3 +653,97 @@ class ResourceTests(unittest.TestCase):
             self.assertIn("new-session", cmds[0])
             self.assertIn("attach-session", cmds[1])
             self.assertEqual(cmds[0].split()[-1], cmds[1].split()[-1])
+
+
+class RecoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.node = dict(
+            at=int(time.time()),
+            link=True,
+            busy=False,
+            hosts=[dict(ip="192.0.2.1", alias="one", ms=10)],
+        )
+        self.inv = Inventory()
+        self.job = (0, 0)
+
+    def run_worker(self, result):
+        inv = self.inv
+        inv.busy = True
+        inv.jobs.add(self.job)
+        inv.until = time.monotonic() + 150
+        proc = Mock()
+        proc.stdout = io.BytesIO(json.dumps([self.job, result]).encode())
+        with (
+            patch("idle.subprocess.Popen", return_value=proc),
+            patch("idle.runtime.command"),
+        ):
+            inv.collect([self.job])
+        return proc
+
+    def test_reminder_does_not_extend_foreground_queries(self):
+        self.run_worker(dict(cards="FFFFFFFF"))
+        self.assertEqual(self.inv.until, 0)
+        self.inv.view([self.node], "watch", 0)
+        self.inv.view([self.node], "poll", 0)
+        self.assertEqual(self.inv.until, 0)
+        self.inv.view([self.node], "poll")
+        self.assertGreater(self.inv.until, time.monotonic())
+
+    def test_auth_pause_survives_outage_and_resumes_only_on_manual_check(self):
+        for reason in ("认证失败", "主机密钥变化", "未核对密钥"):
+            self.run_worker(dict(error=reason))
+            self.inv.invalidate(self.job)
+            with patch("idle.threading.Thread") as thread:
+                for mode in ("view", "monitor", "watch", "poll"):
+                    row = self.inv.view([self.node], mode)["rows"][0]
+                    self.assertEqual(row.get("error"), reason)
+                thread.assert_not_called()
+                self.inv.view([self.node], "refresh")
+                thread.assert_called_once()
+            self.run_worker(dict(cards="FFFFFFFF"))
+            self.assertNotIn(self.job, self.inv.blocked)
+
+    def test_invalidated_queue_does_not_dial(self):
+        self.inv.dropped.add(self.job)
+        proc = self.run_worker({})
+        proc.stdin.write.assert_not_called()
+        self.assertFalse(self.inv.cache)
+
+    def test_failed_sample_breaks_window(self):
+        import metrics
+
+        row = metrics.add_sample(None, dict(cards="FFFFFFFF"), 100)
+        row = metrics.add_sample(row, dict(cards="FFFFFFFF", error="查询失败"), 400)
+        row = metrics.add_sample(row, dict(cards="FFFFFFFF"), 700)
+        self.assertFalse(metrics.matching(row, 10, 0))
+
+    def test_resume_waits_for_local_panel_without_replaying_ssh(self):
+        import session
+
+        read = Mock(
+            side_effect=[
+                TimeoutError(),
+                ConnectionRefusedError(),
+                ("vpn-node", True, 105),
+            ]
+        )
+        launch = Mock(return_value=(0, True))
+        sleep = Mock()
+        with patch("builtins.print"):
+            self.assertEqual(session.run("a" * 64, read, launch, sleep), 0)
+        self.assertEqual(sleep.call_count, 2)
+        launch.assert_called_once()
+
+    def test_changed_panel_credentials_do_not_retry(self):
+        import session, urllib.error
+
+        read = Mock(
+            side_effect=urllib.error.HTTPError("local", 403, "denied", {}, None)
+        )
+        self.addCleanup(read.side_effect.close)
+        launch = Mock()
+        self.assertRaises(
+            urllib.error.HTTPError, session.run, "b" * 64, read, launch, Mock()
+        )
+        read.assert_called_once()
+        launch.assert_not_called()

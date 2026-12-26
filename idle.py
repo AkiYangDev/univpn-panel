@@ -10,12 +10,14 @@ import runtime, metrics
 TTL = 300
 MIN_REFRESH = 60
 LEASE = 8
+BLOCKED = ("认证失败", "主机密钥变化", "未核对密钥")
 
 
 class Inventory:
     def __init__(self, revision=None, configured=None):
         self.configured = configured
         self.dropped = set()
+        self.blocked = {}
         self.revision = revision
         self.cache = {}
         self.jobs = set()
@@ -38,9 +40,9 @@ class Inventory:
             return None
         stamp = int(time.time())
         with self.lock:
-            self.until = max(
-                self.until, time.monotonic() + (150 if mode == "watch" else LEASE)
-            )
+            # A reminder poll must never renew work from a closed browser tab.
+            if mode != "watch" and not (mode == "poll" and group is not None):
+                self.until = max(self.until, time.monotonic() + LEASE)
             order = []
             rows = []
             for i, n in enumerate(nodes):
@@ -74,12 +76,10 @@ class Inventory:
                         else:
                             row["error"] = "未采集"
                         selected = group is None or i == group
-                        if mode in ("monitor", "watch") and old.get("error") in (
-                            "认证失败",
-                            "主机密钥变化",
-                        ):
+                        blocked = self.blocked.get(job)
+                        if blocked and (mode != "refresh" or not selected):
                             selected = False
-                            row.update(old)
+                            row.update(blocked)
                         if selected and (
                             not valid
                             or mode in ("refresh", "watch", "monitor")
@@ -90,6 +90,8 @@ class Inventory:
             if not self.busy and mode != "poll" and order:
                 # Interleave environments so small groups do not wait behind larger ones.
                 order.sort(key=lambda job: job[1])
+                if mode == "watch":
+                    self.until = time.monotonic() + 150
                 self.busy = True
                 self.jobs = set(order)
                 threading.Thread(
@@ -122,6 +124,9 @@ class Inventory:
                     job = next(todo, None)
                     if job is None:
                         break
+                    with self.lock:
+                        if job in self.dropped:
+                            continue
                     inflight.add(job)
                     proc.stdin.write((json.dumps(job) + "\n").encode())
                     proc.stdin.flush()
@@ -131,6 +136,12 @@ class Inventory:
                 key = tuple(key)
                 inflight.remove(key)
                 with self.lock:
+                    if result.get("error") in BLOCKED:
+                        self.blocked[key] = dict(
+                            error=result["error"], at=int(time.time())
+                        )
+                    elif result.get("cards"):
+                        self.blocked.pop(key, None)
                     if key not in self.dropped:
                         self.cache[key] = metrics.add_sample(
                             self.cache.get(key), result, int(time.time())
@@ -152,6 +163,7 @@ class Inventory:
                 proc.stdout.close()
                 proc.wait()
             with self.lock:
+                self.until = 0
                 self.busy = False
                 self.jobs.clear()
                 self.dropped.clear()

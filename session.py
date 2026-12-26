@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import os, subprocess, time, json, urllib.request
+import os, subprocess, time, json, urllib.request, urllib.error
 import profiles as cfg
 import sshbridge
 
@@ -85,23 +85,38 @@ def interactive(args):
         return child.wait(), authenticated
 
 
+def read_status(key, read, sleep):
+    # On wake the local panel can be briefly unavailable. Never retry SSH here.
+    for attempt in range(4):
+        try:
+            return read(key)
+        except urllib.error.HTTPError:
+            raise
+        except OSError:
+            if attempt == 3:
+                raise
+            if not attempt:
+                print("正在等待本机面板响应，按 Ctrl+C 停止。")
+            sleep(3)
+
+
 def run(key, read=status, launch=interactive, sleep=time.sleep, clock=time.time):
     first = True
     failures = 0
     while True:
-        alias, ready, stamp = read(key)
+        alias, ready, stamp = read_status(key, read, sleep)
         if not ready:
             print("等待 VPN 和 SSH 恢复，按 Ctrl+C 停止。")
             while not ready:
                 sleep(5)
-                alias, ready, stamp = read(key)
+                alias, ready, stamp = read_status(key, read, sleep)
         start = clock()
         code, authenticated = launch(command(alias, key, first))
         if code not in (255, -1, 0xFFFFFFFF) or not authenticated:
             return code
         disconnected = clock()
         elapsed = disconnected - start
-        _, online, last = read(key)
+        _, online, last = read_status(key, read, sleep)
         failures = failures + 1 if elapsed < 90 else 1
         if failures > 3:
             return code
@@ -109,7 +124,7 @@ def run(key, read=status, launch=interactive, sleep=time.sleep, clock=time.time)
         print("SSH 已中断。等待下一轮检测后接回 tmux，按 Ctrl+C 停止。")
         while online and last <= disconnected and clock() - last < 120:
             sleep(4)
-            _, online, last = read(key)
+            _, online, last = read_status(key, read, sleep)
         sleep(2)
 
 

@@ -97,7 +97,7 @@ def devices(text, board):
 
 def add_sample(previous, result, stamp):
     frames = []
-    if result.get("cards"):
+    if result.get("cards") and not result.get("error"):
         if previous and 0 <= stamp - previous["at"] <= 360:
             frames = [v for v in previous.get("frames", []) if stamp - v[0] <= 2160]
         free = [m.get("free") for m in result.get("devices", [])]
