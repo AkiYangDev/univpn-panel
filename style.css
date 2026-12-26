@@ -1,11 +1,11 @@
 :root {
-  --ink: #1f3038;
-  --muted: #566871;
-  --faint: #75858c;
-  --rule: #dfe7e9;
-  --wash: #f2f6f7;
-  --accent: #086e70;
-  --good: #087950;
+  --ink: #1b1c21;
+  --muted: #666972;
+  --faint: #797d87;
+  --rule: #e6e7eb;
+  --wash: #f7f8fa;
+  --accent: #5753c4;
+  --good: #158261;
   --error: #bd4032;
   --header: 73px;
   --rail: 300px;
@@ -70,7 +70,7 @@ summary:hover {
 }
 :focus-visible,
 .search:focus-within {
-  outline: 2px solid #428e99;
+  outline: 2px solid #8986e1;
   outline-offset: 2px;
 }
 svg {
@@ -122,7 +122,7 @@ header .bar {
 .brand svg {
   width: 34px;
   height: 34px;
-  color: var(--accent);
+  color: var(--ink);
 }
 nav {
   gap: 30px;
@@ -136,7 +136,7 @@ nav button {
   letter-spacing: 0.015em;
 }
 nav button[aria-pressed='true'] {
-  color: var(--accent);
+  color: var(--ink);
   font-weight: 600;
 }
 nav button[aria-pressed='true']:after {
@@ -162,7 +162,7 @@ nav button[aria-pressed='true']:after {
 }
 #scan,
 .primary {
-  background: #153f48;
+  background: #25262c;
   color: white;
   font-size: 13px;
   font-weight: 550;
@@ -173,7 +173,7 @@ nav button[aria-pressed='true']:after {
 }
 #scan:not(:disabled):hover,
 .primary:not(:disabled):hover {
-  background: #1d5661;
+  background: #404149;
   color: white;
 }
 #scan svg {
@@ -203,7 +203,7 @@ aside:before {
   position: absolute;
   inset: 0 0 0 calc((100vw - 100%) / -2);
   content: '';
-  background: #f6f9fa;
+  background: #f9fafb;
   z-index: -1;
 }
 .section-title {
@@ -472,7 +472,7 @@ kbd {
 }
 .row:hover,
 .machine:hover {
-  background: #f4f9fa;
+  background: #f8f9fd;
 }
 .env {
   color: #34353e;
@@ -513,10 +513,10 @@ kbd {
   stroke: none;
 }
 .latency rect:first-child {
-  fill: #eaf0f2;
+  fill: #eff0f5;
 }
 .latency rect + rect {
-  fill: #57929d;
+  fill: #8582d8;
 }
 .row.fail {
   background: #fff7f4;

@@ -4,7 +4,7 @@ const path = require('node:path');
 (async () => {
   const b = await chromium.launch({ channel: process.env.PW_CHANNEL || 'msedge', headless: true });
   try {
-    const pg = await b.newPage({ viewport: { width: 1200, height: 754 } });
+    const pg = await b.newPage({ viewport: { width: 1294, height: 964 } });
     const clock = Math.round(Date.now() / 1000),
       stamp = clock - 12;
     const nodes = ['研究区', '验证区', '实验室'].map((name, id) => ({
@@ -106,7 +106,7 @@ const path = require('node:path');
         'overflow at ' + width,
       );
     }
-    await pg.setViewportSize({ width: 1200, height: 754 });
+    await pg.setViewportSize({ width: 1294, height: 964 });
     await pg.selectOption('#environment', '1');
     assert.equal(await pg.locator('.row').count(), 5);
     await pg.click('#problems');
