@@ -1,0 +1,133 @@
+"""In-memory NPU snapshot shared between tabs. No background schedule."""
+
+import json
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+TTL = 300
+MIN_REFRESH = 60
+LEASE = 8
+
+
+class Inventory:
+    def __init__(self, revision=None):
+        self.revision = revision
+        self.cache = {}
+        self.jobs = set()
+        self.until = 0
+        self.busy = False
+        self.lock = threading.Lock()
+
+    def view(self, nodes, mode, group=None):
+        if (
+            mode not in ("view", "refresh", "poll")
+            or group is not None
+            and (type(group) is not int or group not in range(len(nodes)))
+        ):
+            return None
+        stamp = int(time.time())
+        with self.lock:
+            self.until = time.monotonic() + LEASE
+            order = []
+            rows = []
+            for i, n in enumerate(nodes):
+                for j, h in enumerate(n["hosts"]):
+                    job = (i, j)
+                    old = self.cache.get(job, {})
+                    age = stamp - old.get("at", 0)
+                    valid = 0 <= age < TTL
+                    online = (
+                        n["at"] > stamp - 150
+                        and not n["busy"]
+                        and n["link"]
+                        and (h["ms"] or 0) > 0
+                    )
+                    row = dict(ip=h["ip"], alias=h["alias"], id=i)
+                    if not online:
+                        row["error"] = "等待检测" if not n["at"] else "SSH 未就绪"
+                    else:
+                        if valid:
+                            row.update(old)
+                        elif old:
+                            row["error"] = "已过期"
+                        else:
+                            row["error"] = "未采集"
+                        selected = group is None or i == group
+                        if selected and (
+                            not valid or mode == "refresh" and age >= MIN_REFRESH
+                        ):
+                            order.append(job)
+                    rows.append((job, row))
+            if not self.busy and mode != "poll" and order:
+                # Interleave environments so small groups do not wait behind larger ones.
+                order.sort(key=lambda job: job[1])
+                self.busy = True
+                self.jobs = set(order)
+                threading.Thread(
+                    target=self.collect, args=(order,), daemon=True
+                ).start()
+            return dict(
+                busy=self.busy,
+                clock=stamp,
+                ttl=TTL,
+                rows=[dict(r, pending=k in self.jobs) for k, r in rows],
+            )
+
+    def collect(self, order):
+        proc = watchdog = None
+        try:
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    str(Path(__file__).with_name("idle_worker.py")),
+                    self.revision,
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                creationflags=subprocess.CREATE_NO_WINDOW
+                | subprocess.BELOW_NORMAL_PRIORITY_CLASS,
+            )
+            watchdog = threading.Timer(150, proc.kill)
+            watchdog.start()
+            inflight = set()
+            todo = iter(order)
+            while True:
+                while len(inflight) < 2 and time.monotonic() < self.until:
+                    job = next(todo, None)
+                    if job is None:
+                        break
+                    inflight.add(job)
+                    proc.stdin.write((json.dumps(job) + "\n").encode())
+                    proc.stdin.flush()
+                if not inflight:
+                    break
+                key, result = json.loads(proc.stdout.readline())
+                key = tuple(key)
+                inflight.remove(key)
+                with self.lock:
+                    self.cache[key] = dict(result, at=int(time.time()))
+                    self.jobs.remove(key)
+            proc.stdin.close()
+            proc.wait(timeout=4)
+        except Exception:
+            with self.lock:
+                for key in self.jobs:
+                    self.cache[key] = dict(error="采集器异常", at=int(time.time()))
+        finally:
+            if watchdog:
+                watchdog.cancel()
+            if proc and proc.poll() is None:
+                proc.kill()
+            if proc:
+                proc.stdin.close()
+                proc.stdout.close()
+                proc.wait()
+            with self.lock:
+                self.busy = False
+                self.jobs.clear()

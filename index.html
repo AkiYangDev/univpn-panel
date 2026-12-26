@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>VPN 控制台</title>
+<link rel="stylesheet" href="/style.css">
+<script defer src="/ui.js"></script>
+</head>
+<body>
+<svg class="defs" aria-hidden="true"><defs>
+<symbol id="mark" viewBox="0 0 44 40">
+ <g fill="none" stroke="currentColor" stroke-width="4.8" stroke-linecap="round">
+  <path d="m4 16 5-8c4-6 11-4 14 1l9 16"/>
+  <path d="m40 24-5 8c-4 6-11 4-14-1L12 15"/>
+  <path d="m4 24 5 8c2 3 5 4 8 3M40 16l-5-8c-2-3-5-4-8-3"/>
+ </g>
+</symbol>
+<symbol id="refresh" viewBox="0 0 24 24"><path d="M20.5 10a8.6 8.6 0 0 0-15.7-3L3 10m0-6v6h6M3.5 14a8.6 8.6 0 0 0 15.7 3l1.8-3m0 6v-6h-6"/></symbol>
+<symbol id="search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.8"/><path d="m16 16 5 5"/></symbol>
+<symbol id="copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="13" rx="2.5"/><path d="M15 5V4a1 1 0 0 0-1-1H5a2 2 0 0 0-2 2v10a1 1 0 0 0 1 1h1"/></symbol>
+<symbol id="outside" viewBox="0 0 24 24"><path d="M6 18 18 6m-9 0h9v9"/></symbol>
+<symbol id="down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+<symbol id="activity" viewBox="0 0 24 24"><path d="M2 12h5l3-8 4 16 3-8h5"/></symbol>
+<symbol id="arrow" viewBox="0 0 24 24"><path d="M12 4v16m-6-6 6 6 6-6"/></symbol>
+<symbol id="switcher" viewBox="0 0 24 24"><path d="M7 4v16M3 8l4-4 4 4m6 12V4m-4 12 4 4 4-4"/></symbol>
+</defs></svg>
+<header>
+ <div class="wrap bar">
+  <div class="brand"><svg><use href="#mark"/></svg>VPN 控制台</div>
+  <nav aria-label="主视图">
+   <button id="network" aria-pressed="true">连接状态</button>
+   <button id="capacity" aria-pressed="false">机器空闲</button>
+   <button id="timeline" aria-pressed="false">连接记录</button>
+  </nav>
+  <div class="monitor"><svg><use href="#activity"/></svg><span id="live">正在同步</span><time id="stamp"></time></div>
+  <button id="scan"><svg><use href="#refresh"/></svg>立即检测</button>
+ </div>
+</header>
+<main class="wrap">
+ <div id="warn" role="alert" hidden></div>
+ <section id="connections">
+  <aside>
+   <div class="section-title"><h2>VPN 网关</h2><span id="stats"></span></div>
+   <div id="grid"></div>
+   <button id="configure">管理本机配置</button>
+   <button id="stop">退出后台巡检</button>
+  </aside>
+  <section class="list">
+   <div class="section-title">
+    <h1>服务器</h1><span id="summary" aria-live="polite"></span>
+    <label class="search"><svg><use href="#search"/></svg><input type="search" id="find" aria-label="搜索 IP 或别名" placeholder="搜索 IP 或别名" autocomplete="off" spellcheck="false"><kbd>/</kbd></label>
+   </div>
+   <div class="cols labels"><span>环境</span><span>IP 地址</span><span>SSH 别名</span>
+    <button id="sort" title="按握手耗时排序">握手耗时<svg><use href="#switcher"/></svg></button>
+   </div>
+   <div id="servers"></div>
+  </section>
+ </section>
+ <section id="inventory" hidden>
+  <div class="section-title"><h1 id="freeCount">正在查询</h1><span id="freeStats"></span>
+   <button id="only" aria-pressed="false">只看整机空闲</button>
+  </div>
+  <div class="key"><span id="progress"></span><span class="F">空闲</span><span class="B">占用</span><span class="alarm">告警</span><span class="unknown">未知</span></div>
+  <div id="pools"></div>
+  <footer>按需采集，结果保留 5 分钟。整机空闲要求全部物理卡健康、无进程且利用率为零，双芯片机型同时检查每张卡的两颗芯片。</footer>
+ </section>
+ <section id="history" hidden>
+  <div class="section-title"><h1>连接记录</h1>
+   <select id="eventFilter" aria-label="按环境筛选记录"><option value="">全部环境</option></select>
+  </div>
+  <div id="events"></div>
+  <button id="expand">展开记录</button>
+ </section>
+</main>
+<dialog id="otp" aria-labelledby="otp-title">
+ <h2 id="otp-title">二次验证</h2>
+ <p>输入短信或邮箱收到的验证码</p>
+ <input type="password" id="code" aria-label="验证码" inputmode="numeric" maxlength="8" autocomplete="off">
+ <p id="ttl"></p>
+ <div class="bar"><button id="later">稍后</button><button class="primary" id="send">验证并连接</button></div>
+</dialog>
+<div id="toast" role="status" hidden></div>
+</body></html>

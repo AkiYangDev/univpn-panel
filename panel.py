@@ -1,0 +1,770 @@
+"""Windows local VPN monitor. SSH authentication only for on-demand NPU checks."""
+
+import os, sys, json, socket, time, threading, subprocess, secrets, re
+from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from contextlib import nullcontext
+from functools import partial
+
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
+from idle import Inventory
+import reliability as health
+
+import profiles as cfg
+import clients
+import psutil
+
+DATA = cfg.DATA
+DATA.mkdir(parents=True, exist_ok=True)
+HOST = "127.0.0.1"
+PORT = cfg.PORT
+ORIGIN = cfg.ORIGIN
+GROUPS = cfg.groups()
+REVISION = cfg.digest(GROUPS)
+inventory = Inventory(REVISION)
+IDS = range(len(GROUPS))
+NAMES = [g["name"] for g in GROUPS]
+GATES = [cfg.endpoint(g["gateway"]) for g in GROUPS]
+SOCKS = [g.get("port") for g in GROUPS]
+IPS = [[h["ip"] for h in g["hosts"]] for g in GROUPS]
+ALIAS = [[h["alias"] for h in g["hosts"]] for g in GROUPS]
+
+
+def kind(i):
+    return GROUPS[i]["kind"]
+
+
+lock = threading.RLock()
+wake = threading.Event()
+requests = set()
+now = time.time
+token = secrets.token_urlsafe(32)
+interval = 60
+
+
+def load(name, default):
+    try:
+        return json.loads((DATA / name).read_text("utf8"))
+    except Exception:
+        return default
+
+
+def save(name, obj):
+    tmp = DATA / (name + ".tmp")
+    tmp.write_text(json.dumps(obj, ensure_ascii=False), "utf8")
+    tmp.replace(DATA / name)
+
+
+events = load("history.json", [])
+# Reordering or editing profiles must never inherit another gateway's permissions.
+saved = load("options.json", {})
+keys = [cfg.tunnel_key(g) for g in GROUPS]
+settings = {
+    "auto": [saved.get(k, {}).get("auto", False) for k in keys],
+    "last": [saved.get(k, {}).get("last", 0) for k in keys],
+    "recovery": {str(i): saved[k]["policy"] for i, k in enumerate(keys) if k in saved},
+}
+
+
+def persist():
+    save(
+        "options.json",
+        {
+            k: dict(
+                auto=settings["auto"][i], last=settings["last"][i], policy=policy(i)
+            )
+            for i, k in enumerate(keys)
+        },
+    )
+
+
+def log(i, msg):
+    with lock:
+        events.insert(
+            0, dict(at=int(now()), title=NAMES[i] if i >= 0 else "面板", msg=msg)
+        )
+        del events[2000:]
+        save("history.json", events)
+
+
+def policy(i):
+    return health.policy(settings, i)
+
+
+def node(i):
+    return dict(
+        id=i,
+        kind=kind(i),
+        name=NAMES[i],
+        gate="%s:%s" % GATES[i],
+        port=SOCKS[i],
+        auto=settings["auto"][i],
+        phase="检查中",
+        msg=policy(i)["reason"],
+        at=0,
+        fail=0,
+        busy=False,
+        link=False,
+        active=0,
+        otp=False,
+        expiry=0,
+        hosts=[dict(ip=h, alias=a, ms=None) for h, a in zip(IPS[i], ALIAS[i])],
+    )
+
+
+state = [node(i) for i in IDS]
+scanning = False
+pending = {}
+stop_requested = threading.Event()
+
+
+def tcp():
+    return psutil.net_connections("tcp4")
+
+
+def owner(i, links):
+    return next(
+        (
+            c.pid
+            for c in links
+            if c.status == "LISTEN" and tuple(c.laddr) == (HOST, SOCKS[i])
+        ),
+        None,
+    )
+
+
+def active(i, links):
+    return sum(
+        1
+        for c in links
+        if c.status == "ESTABLISHED" and tuple(c.laddr) == (HOST, SOCKS[i])
+    )
+
+
+def bound(i, links):
+    return [
+        c.pid for c in links if c.status == "ESTABLISHED" and tuple(c.raddr) == GATES[i]
+    ]
+
+
+def owned(i, pid):
+    return clients.owned(GROUPS[i], pid)
+
+
+def safe_routes(i):
+    idx = cfg.interface(GROUPS[i]["adapter"])
+    return {ip for ip in IPS[i] if idx and cfg.best(ip) == idx}
+
+
+def probe(ip, port):
+    start = time.monotonic()
+    try:
+        with socket.create_connection(
+            (HOST, port) if port else (ip, 22), timeout=4
+        ) as s:
+            with s.makefile("rb") as f:
+                if port:
+                    s.sendall(bytes([5, 1, 0]))
+                    if f.read(2) != bytes([5, 0]):
+                        return -1
+                    s.sendall(
+                        bytes([5, 1, 0, 1]) + socket.inet_aton(ip) + bytes([0, 22])
+                    )
+                    r = f.read(4)
+                    if r[:2] != bytes([5, 0]):
+                        return -1
+                    f.read({1: 4, 4: 16}[r[3]] + 2)
+                if f.readline(256).startswith(b"SSH-2.0-"):
+                    return max(1, round((time.monotonic() - start) * 1000))
+    except (OSError, KeyError, IndexError):
+        pass
+    return -1
+
+
+def decision(link, ready, results):
+    if not ready:
+        return "链路异常" if link else "已断开"
+    good = sum(m > 0 for m in results)
+    return "全部可达" if good == len(results) else ("部分可达" if good else "SSH 超时")
+
+
+def check(i, links, pool):
+    pid = owner(i, links)
+    linked = bool(bound(i, links))
+    if kind(i) == "official":
+        allowed = safe_routes(i) if any(owned(i, p) for p in bound(i, links)) else set()
+    else:
+        allowed = set(IPS[i]) if owned(i, pid) else set()
+    targets = [ip for ip in IPS[i] if ip in allowed]
+    measured = dict(zip(targets, pool.map(partial(probe, port=SOCKS[i]), targets)))
+    vals = [measured.get(ip) for ip in IPS[i]]
+    phase = decision(linked, bool(targets), [v or -1 for v in vals])
+    if (
+        kind(i) == "official"
+        and linked
+        and len(targets) < len(IPS[i])
+        and phase != "部分可达"
+    ):
+        phase = "链路异常"
+    return phase, linked, vals, active(i, links)
+
+
+def eligible(n, stamp):
+    i = n["id"]
+    return (
+        n["auto"]
+        and not n["busy"]
+        and not n["otp"]
+        and not n["active"]
+        and n["fail"] >= 3
+        and health.ready(policy(i), stamp, settings["last"][i])
+        and not health.cooldown(policy(i), stamp, kind(i))
+        and (kind(i) != "official" or not n["link"])
+    )
+
+
+def observe(i, phase, link, vals, users, scheduled):
+    n = state[i]
+    if n["busy"] or n["otp"]:
+        return
+    stamp = int(now())
+    r = policy(i)
+    good = sum(bool(v and v > 0) for v in vals)
+    if n["phase"] != phase:
+        log(i, phase + " · " + str(good) + "/" + str(len(vals)))
+    n.update(
+        phase=phase,
+        link=link,
+        active=users,
+        at=stamp,
+        fail=0 if good else n["fail"] + int(scheduled),
+    )
+    for h, v in zip(n["hosts"], vals):
+        h["ms"] = v
+    restored = health.sample(r, stamp, good, scheduled)
+    if restored:
+        log(i, restored)
+    n["msg"] = r["reason"]
+    if kind(i) == "official" and link and phase == "链路异常":
+        n["msg"] = "请检查 VPN 网卡与内网路由，已跳过不匹配的目标"
+    if kind(i) == "official" and good and None in vals:
+        n["msg"] = "部分主机未走 VPN 路由，已跳过检测"
+    if not scheduled or not n["auto"] or n["fail"] < 3:
+        return
+    # Never disconnect an official session or a proxy with live clients.
+    problem = ""
+    if kind(i) == "official" and link:
+        problem = (
+            "网关仍连接，TAP 路由或客户端归属异常"
+            if phase == "链路异常"
+            else "网关仍连接，整组 SSH 无响应，保留 UniVPN"
+        )
+    elif users:
+        problem = "整组 SSH 无响应，保留正在使用的代理"
+    if problem:
+        n["msg"] = problem
+        if not r["alert"]:
+            r["alert"] = problem
+            log(i, problem)
+            notify(i, "health")
+    elif r["hold"] and not r["alert"]:
+        r["alert"] = r["hold"]
+        log(i, "等待人工确认 · " + r["hold"])
+        notify(i, "attention")
+    elif eligible(n, now()):
+        start(i, True)
+
+
+def scan(ids=IDS, scheduled=True):
+    global scanning
+    with lock:
+        if scanning:
+            return
+        scanning = True
+    try:
+        links = tcp()
+        with ThreadPoolExecutor(16) as pool, ThreadPoolExecutor(3) as group:
+            jobs = {i: group.submit(check, i, links, pool) for i in ids}
+            for i, job in jobs.items():
+                try:
+                    phase, link, vals, users = job.result()
+                except Exception as e:
+                    with lock:
+                        n = state[i]
+                        if n["busy"] or n["otp"]:
+                            continue
+                        if n["phase"] != "检测异常":
+                            log(i, "检测异常 · " + type(e).__name__)
+                        n.update(phase="检测异常", at=int(now()), fail=0, link=False)
+                        for h in n["hosts"]:
+                            h["ms"] = None
+                    continue
+                with lock:
+                    observe(i, phase, link, vals, users, scheduled)
+        with lock:
+            persist()
+    finally:
+        with lock:
+            scanning = False
+
+
+def official(i, mode):
+    return clients.official(GROUPS[i], i, mode, REVISION)
+
+
+OFFICIAL = {
+    "online": "UniVPN 显示在线，等待网关连接",
+    "connecting": "已请求连接，请在 UniVPN 检查验证提示",
+    "opened": "已打开 UniVPN",
+    "dialog": "请在 UniVPN 处理弹窗或验证",
+    "account": "请在 UniVPN 核对账号",
+    "profile": "请在 UniVPN 选择与配置网关一致的连接",
+    "unavailable": "UniVPN 界面未就绪",
+}
+
+
+class RetryLater(RuntimeError):
+    pass
+
+
+def clear_stale(i):
+    links = tcp()
+    pid = owner(i, links)
+    if not pid:
+        if bound(i, links):
+            raise RetryLater("已有网关连接，等待代理就绪")
+        return
+    if not owned(i, pid):
+        raise RuntimeError("端口由其他程序占用")
+    p = psutil.Process(pid)
+    if active(i, links):
+        raise RetryLater("仍有活动连接，暂不重连")
+    with ThreadPoolExecutor(4) as pool:
+        if any(v > 0 for v in pool.map(partial(probe, port=SOCKS[i]), IPS[i])):
+            raise RetryLater("SSH 已恢复，保留现有连接")
+    time.sleep(0.6)
+    links = tcp()
+    if owner(i, links) != pid or active(i, links) or not owned(i, pid):
+        raise RetryLater("连接状态变化，已保留原会话")
+    p.terminate()
+    p.wait(5)
+    time.sleep(1)
+
+
+def stream(p, request, ready):
+    # uvpn reserves the listener BEFORE login. READY is emitted after MFA and tunnel setup.
+    tail = b""
+    while b := p.stderr.read(1):
+        tail = (tail + b.lower())[-120:]
+        if tail.endswith((b"verification code:", b"requires the sms/email")):
+            request.set()
+        if tail.endswith(b"ready mixed socks5/http proxy "):
+            ready.set()
+
+
+def notify(i, kind="otp"):
+    try:
+        subprocess.Popen(
+            [
+                Path(os.environ["SystemRoot"])
+                / "System32/WindowsPowerShell/v1.0/powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-File",
+                ROOT / "notify.ps1",
+                NAMES[i],
+                kind,
+            ],
+            creationflags=cfg.CWD_FLAGS,
+        )
+    except OSError:
+        pass
+
+
+def before_login(i, auto):
+    # Persist a guard *before* crossing into the client. A crash here must not
+    # cause the supervisor to submit another login or request another code.
+    with lock:
+        r = policy(i)
+        health.pause(r, "登录结果未确认，请检查客户端")
+        health.count(r, int(now()), "auto" if auto else "manual")
+        r["action"] = "尝试自动恢复" if auto else "尝试手动恢复"
+        persist()
+
+
+def connect(i, auto=False):
+    if cfg.digest(cfg.groups()) != REVISION:
+        raise RetryLater("配置已更新，等待重新加载")
+    if kind(i) == "official" and bound(i, tcp()):
+        raise RetryLater("网关仍连接，保留 UniVPN")
+    try:
+        with socket.create_connection(GATES[i], timeout=6):
+            pass
+    except OSError:
+        return "network", "网关暂不可达"
+    if kind(i) == "official":
+        if bound(i, tcp()):
+            raise RetryLater("网关已恢复，保留 UniVPN")
+        before_login(i, auto)
+        result = official(i, "connect")
+        if result in ("unavailable", "online"):
+            return "retry", OFFICIAL[result]
+        if result == "connecting":
+            time.sleep(8)
+            if bound(i, tcp()):
+                return "verify", "网关已连接，正在验证 SSH"
+        return "hold", OFFICIAL.get(result, "请在 UniVPN 检查登录状态")
+    clients.credentials(GROUPS[i])
+    clear_stale(i)
+    before_login(i, auto)
+    try:
+        p = clients.spawn(GROUPS[i])
+    except (FileNotFoundError, PermissionError) as e:
+        raise RetryLater("客户端未能启动") from e
+    request = threading.Event()
+    ready = threading.Event()
+    if kind(i) == "uvpn":
+        threading.Thread(target=stream, args=(p, request, ready), daemon=True).start()
+    sent = False
+    deadline = now() + 35
+    while now() < deadline:
+        if p.poll() is not None:
+            return "hold", "登录已结束，请检查认证后重试"
+        if kind(i) != "uvpn" or ready.is_set():
+            pid = owner(i, tcp())
+            if pid == p.pid and owned(i, pid):
+                return "verify", "隧道已建立，正在验证 SSH"
+        if request.is_set() and not sent:
+            with lock:
+                pending[i] = p
+                state[i].update(
+                    otp=True, expiry=int(now() + 100), msg="等待短信或邮箱验证码"
+                )
+                health.count(policy(i), int(now()), "otp")
+                persist()
+                log(i, "等待二次验证")
+            notify(i)
+            while p.poll() is None and now() < state[i]["expiry"] and state[i]["otp"]:
+                time.sleep(0.25)
+            with lock:
+                pending.pop(i, None)
+                if state[i]["otp"]:
+                    if p.poll() is None:
+                        p.terminate()
+                    return "hold", "验证码等待已结束，请手动恢复连接"
+            sent = True
+            deadline = now() + 25
+        time.sleep(0.6)
+    if kind(i) == "uvpn" and p.poll() is None and not ready.is_set():
+        p.terminate()
+    return "hold", "登录结果未确认，请检查网关或客户端"
+
+
+def submit(i, code):
+    with lock:
+        if (
+            not re.fullmatch("[0-9]{4,8}", code)
+            or not state[i]["otp"]
+            or i not in pending
+            or pending[i].poll() is not None
+            or now() >= state[i]["expiry"]
+        ):
+            return False
+        pending[i].stdin.write((code + "\n").encode())
+        pending[i].stdin.close()
+        state[i].update(otp=False, msg="验证码已提交")
+        return True
+
+
+def recover(i, auto=False):
+    try:
+        result, msg = connect(i, auto)
+    except RetryLater as e:
+        result, msg = "retry", str(e)
+    except RuntimeError as e:
+        result, msg = (
+            "hold",
+            str(e) if type(e) in (RuntimeError, RetryLater) else "请检查客户端",
+        )
+    except Exception as e:
+        result = "hold" if policy(i)["hold"] else "retry"
+        msg = "连接失败 · " + type(e).__name__
+    with lock:
+        if kind(i) == "uvpn":
+            pending.pop(i, None)
+        stamp = int(now())
+        r = policy(i)
+        if result == "hold":
+            health.pause(r, msg)
+            r["alert"] = msg
+            notify(i, "attention")
+        elif result == "verify":
+            # An open port is not proof of SSH. No repeated SMS if probes fail.
+            r["starts"] = (r.get("starts", []) + [stamp])[-2:]
+            if kind(i) == "unispoke":
+                r.update(next=stamp + 1800, hold="", reason="代理已启动，等待 SSH 恢复")
+            else:
+                health.pause(r, "已发起连接，若 SSH 持续失败请检查客户端")
+        else:
+            health.defer(r, stamp, msg, network=result == "network")
+            if result == "network" and settings["last"][i]:
+                r["next"] = int(settings["last"][i]) + 60
+        state[i].update(
+            busy=False,
+            otp=False,
+            msg=msg,
+            fail=0 if result == "verify" else state[i]["fail"],
+        )
+        persist()
+        log(i, msg)
+        requests.add(i)
+    wake.set()
+
+
+def start(i, auto=False):
+    with lock:
+        n = state[i]
+        if stop_requested.is_set():
+            return False
+        if auto and not eligible(n, now()):
+            return False
+        if (
+            n["busy"]
+            or n["otp"]
+            or n["phase"] not in ("已断开", "链路异常", "SSH 超时")
+            or n["active"]
+        ):
+            return False
+        if kind(i) == "uvpn" and any(
+            kind(j) == "uvpn" and state[j]["busy"] for j in IDS if j != i
+        ):
+            return False
+        if kind(i) == "official" and (
+            n["link"]
+            or any(
+                kind(j) == "official" and (state[j]["busy"] or state[j]["link"])
+                for j in IDS
+                if j != i
+            )
+        ):
+            return False
+        if now() - settings["last"][i] < 60:
+            return False
+        settings["last"][i] = int(now())
+        persist()
+        n.update(busy=True, msg="正在恢复连接")
+        log(i, "自动检查恢复条件" if auto else "手动恢复连接")
+        threading.Thread(target=recover, args=(i, auto), daemon=True).start()
+        return True
+
+
+def snapshot():
+    stamp = int(now())
+    return [
+        dict(
+            n,
+            stats=health.summary(policy(i), stamp),
+            since=policy(i)["since"],
+            retry=max(policy(i)["next"], health.cooldown(policy(i), stamp, kind(i))),
+            hold=bool(policy(i)["hold"]) and not n["busy"],
+        )
+        for i, n in enumerate(state)
+    ]
+
+
+def loop():
+    due = 0
+    while True:
+        with lock:
+            wake.clear()
+            scheduled = time.monotonic() >= due
+            targets = sorted(requests) if requests and not scheduled else list(IDS)
+            requests.clear()
+            if scheduled:
+                due = time.monotonic() + interval
+        try:
+            scan(targets, scheduled)
+        except Exception as e:
+            log(-1, "检查失败 · " + type(e).__name__)
+        wake.wait(max(0, due - time.monotonic()))
+
+
+def api(action, body):
+    if action == "stop":
+        with lock:
+            if inventory.busy or any(n["busy"] for n in state):
+                return {"ok": False, "message": "正在查询或连接，请稍后重试"}
+            stop_requested.set()
+            return {"ok": True, "message": "已停止后台巡检，VPN 客户端独立运行"}
+    if action == "configure":
+        subprocess.Popen(
+            [sys.executable, "-I", "-B", ROOT / "configure.py"],
+            creationflags=cfg.CWD_FLAGS,
+        )
+        return {"ok": True}
+    i = body.get("id")
+    if action == "idle":
+        with lock:
+            if cfg.digest(cfg.groups()) != REVISION:
+                raise ValueError()
+            return inventory.view(state, body.get("mode"), i)
+    if action == "state":
+        with lock:
+            return dict(
+                nodes=snapshot(),
+                events=events[:100],
+                scanning=scanning,
+                clock=int(now()),
+                interval=interval,
+            )
+    if action == "scan":
+        with lock:
+            if not scanning:
+                requests.update([i] if type(i) == int and i in IDS else IDS)
+                wake.set()
+        return {"ok": True}
+    if type(i) != int or i not in IDS:
+        return
+    if action == "toggle":
+        with lock:
+            settings["auto"][i] = state[i]["auto"] = not state[i]["auto"]
+            state[i]["fail"] = 0
+            persist()
+            log(i, "已启用自动维护" if state[i]["auto"] else "已暂停自动维护，连接保留")
+        return {"ok": True}
+    if action == "connect":
+        return {"ok": start(i)}
+    if (
+        action == "otp"
+        and kind(i) == "uvpn"
+        and body.get("expiry") == state[i]["expiry"]
+    ):
+        return {"ok": submit(i, body.get("code", ""))}
+    if action == "open" and kind(i) == "official":
+        return {
+            "ok": True,
+            "message": OFFICIAL.get(official(i, "open"), "请在 UniVPN 检查状态"),
+        }
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def reply(self, status, data, mime="application/json"):
+        self.send_response(status)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Type", mime + "; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; object-src 'none'",
+        )
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        files = {
+            "/": ("index.html", "text/html"),
+            "/ui.js": ("ui.js", "text/javascript"),
+            "/style.css": ("style.css", "text/css"),
+        }
+        if self.headers.get("Host") != ORIGIN[7:] or self.path not in files:
+            return self.reply(404, b"")
+        name, mime = files[self.path]
+        self.reply(200, (ROOT / name).read_bytes(), mime)
+
+    def do_POST(self):
+        if (
+            self.headers.get("Host") != ORIGIN[7:]
+            or self.headers.get("Origin") != ORIGIN
+            or not secrets.compare_digest(self.headers.get("X-Panel", ""), token)
+        ):
+            return self.reply(403, b"{}")
+        try:
+            length = int(self.headers["Content-Length"])
+            if not 0 < length < 512:
+                raise ValueError()
+            body = json.loads(self.rfile.read(length))
+            with lock if self.path == "/state" else nullcontext():
+                out = json.dumps(api(self.path[1:], body), ensure_ascii=False).encode()
+        except Exception:
+            return self.reply(400, b"{}")
+        self.reply(200, out)
+
+
+def show():
+    cfg.show()
+
+
+def main():
+    import msvcrt
+
+    singleton = open(DATA / "panel.lock", "a+b")
+    try:
+        msvcrt.locking(singleton.fileno(), msvcrt.LK_NBLCK, 1)
+    except OSError:
+        if "--silent" not in sys.argv:
+            show()
+        return
+    if "--show" in sys.argv:
+        # Desktop shortcut during a supervisor restart: release the panel lock
+        # and wait for the supervised instance to own it before opening.
+        singleton.close()
+        for _ in range(25):
+            time.sleep(0.25)
+            with open(DATA / "panel.lock", "a+b") as test:
+                try:
+                    msvcrt.locking(test.fileno(), msvcrt.LK_NBLCK, 1)
+                except OSError:
+                    time.sleep(0.25)
+                    show()
+                    return
+        return
+    srv = ThreadingHTTPServer((HOST, PORT), Handler, bind_and_activate=False)
+    srv.allow_reuse_address = False
+    srv.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+    srv.server_bind()
+    srv.server_activate()
+    (DATA / "access.dpapi").write_text(cfg.seal(token.encode(), "panel"), "ascii")
+    (DATA / "pid").write_text(str(os.getpid()))
+    log(-1, "后台巡检已启动")
+    scanner = threading.Thread(target=loop, daemon=True)
+    scanner.start()
+    checked = 0
+
+    def check_worker():
+        nonlocal checked
+        if stop_requested.is_set():
+            raise SystemExit(43)
+        if time.monotonic() - checked > 2:
+            checked = time.monotonic()
+            if (
+                not scanning
+                and not inventory.busy
+                and not any(n["busy"] for n in state)
+            ):
+                try:
+                    changed = cfg.digest(cfg.groups()) != REVISION
+                except Exception:
+                    changed = False
+                if changed:
+                    log(-1, "配置已更新，正在重新载入")
+                    raise SystemExit(42)
+        if not scanner.is_alive():
+            raise RuntimeError("巡检线程已退出")
+
+    srv.service_actions = check_worker
+    if "--silent" not in sys.argv:
+        show()
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

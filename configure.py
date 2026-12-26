@@ -1,0 +1,417 @@
+"""Native per-user editor. Secrets never enter the browser or the command line."""
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import subprocess
+from tkinter import (
+    Tk,
+    StringVar,
+    Text,
+    BooleanVar,
+    filedialog,
+    messagebox,
+    ttk,
+    simpledialog,
+)
+import psutil
+import profiles as cfg
+
+KINDS = {"官方 UniVPN": "official", "uvpn (univpn-cli)": "uvpn", "UniSpoke": "unispoke"}
+BOARDS = {"仅检查连接": "off", "双芯片 / 8 卡": "dual", "单芯片 / 8 卡": "single"}
+
+
+def parse_hosts(text, previous):
+    result = []
+    for line in text.splitlines():
+        fields = line.split()
+        if not fields:
+            continue
+        if len(fields) > 3:
+            raise ValueError("每行最多三项：IP、别名、SSH 用户名")
+        ip = cfg.ipv4(fields[0])
+        alias = fields[1] if len(fields) > 1 else ip
+        username = fields[2] if len(fields) > 2 else ""
+        host = dict(ip=ip, alias=alias, user=username)
+        for old in previous:
+            if old["ip"] == ip and old["user"] == username and old.get("secret"):
+                host["secret"] = old["secret"]
+        result.append(host)
+    return result
+
+
+def locate(kind):
+    for p in psutil.process_iter(["name", "exe"]):
+        if (p.info["name"] or "").lower() in cfg.BINARIES[kind] and p.info["exe"]:
+            return p.info["exe"]
+    return ""
+
+
+class Editor:
+    def __init__(self, win):
+        self.win = win
+        self.items = cfg.groups() if cfg.CONFIG.exists() else []
+        self.sites = cfg.sites()
+        try:
+            self.adapters = {
+                row["Name"] + "  /  " + row["InterfaceDescription"]: guid
+                for guid, row in cfg.adapters().items()
+            }
+        except Exception:
+            self.adapters = {}
+        win.title("UniVPN Panel   /   本机配置")
+        win.iconbitmap(str(cfg.ROOT / "vpn.ico"))
+        win.columnconfigure(0, weight=1)
+        win.rowconfigure(0, weight=1)
+        body = ttk.Frame(win, padding=(24, 14))
+        self.body = body
+        body.grid(sticky="nsew")
+        body.columnconfigure(1, weight=1)
+        self.fields = {}
+        self.widgets = {}
+        self.row = 0
+        self.field("pick", "当前环境", [], self.load)
+        self.field("name", "显示名称")
+        self.field("kind", "客户端", list(KINDS), self.kind)
+        self.field("profile", "本机连接", list(self.sites), self.choose, editable=True)
+        self.field("gateway", "网关 IPv4:端口")
+        self.field("user", "VPN 用户名")
+        self.field("password", "VPN 密码", secret=True)
+        self.field("exe", "客户端程序", browse=True)
+        self.field("adapter", "VPN 网卡", list(self.adapters))
+        self.field("port", "本机 SOCKS5 端口")
+        self.field("pin", "证书 SHA-256")
+        self.field("server_name", "TLS 服务名（可选）")
+        self.field("ca", "CA 文件（可选）", browse=True)
+        self.hint = ttk.Label(body, foreground="#495569", wraplength=620)
+        self.hint.grid(row=self.row, column=0, columnspan=3, sticky="w", pady=6)
+        self.row += 1
+        self.field("board", "NPU 查询", list(BOARDS))
+        ttk.Label(
+            body,
+            text="服务器，每行填 IP，后面可加别名和 SSH 用户名，例如 192.0.2.21  node-01  operator",
+        ).grid(row=self.row, column=0, columnspan=3, sticky="w", pady=(6, 3))
+        self.row += 1
+        self.hosts = Text(
+            body, width=72, height=6, font=("Consolas", 10), wrap="none", undo=False
+        )
+        self.hosts.grid(row=self.row, column=0, columnspan=3, sticky="nsew")
+        body.rowconfigure(self.row, weight=1)
+        self.row += 1
+        self.startup = BooleanVar(value=self.shortcut(True).exists())
+        ttk.Checkbutton(
+            body, text="登录 Windows 后在后台巡检", variable=self.startup
+        ).grid(row=self.row, column=0, columnspan=2, sticky="w", pady=9)
+        self.row += 1
+        actions = ttk.Frame(body)
+        actions.grid(row=self.row, column=0, columnspan=3, sticky="ew")
+        for text, action in [
+            ("新增环境", self.new),
+            ("删除当前", self.delete),
+            ("SSH 密码…", self.ssh),
+            ("保存", self.save),
+            ("保存并打开", self.launch),
+        ]:
+            ttk.Button(actions, text=text, command=action).pack(
+                side="left", padx=(0, 8)
+            )
+        self.refresh(0)
+
+    def field(
+        self,
+        key,
+        label,
+        choices=None,
+        callback=None,
+        editable=False,
+        secret=False,
+        browse=False,
+    ):
+        v = self.fields[key] = StringVar()
+        lab = ttk.Label(self.body, text=label, width=20)
+        lab.grid(row=self.row, column=0, sticky="w")
+        if choices is not None:
+            w = ttk.Combobox(
+                self.body,
+                textvariable=v,
+                values=choices,
+                state="normal" if editable else "readonly",
+            )
+            if callback:
+                w.bind("<<ComboboxSelected>>", callback)
+        else:
+            w = ttk.Entry(self.body, textvariable=v, show="●" if secret else "")
+        w.grid(
+            row=self.row, column=1, columnspan=1 if browse else 2, sticky="ew", pady=3
+        )
+        self.widgets[key] = [lab, w]
+        if browse:
+
+            def select():
+                f = filedialog.askopenfilename()
+                if f:
+                    v.set(f)
+
+            btn = ttk.Button(self.body, text="浏览…", command=select)
+            btn.grid(row=self.row, column=2, padx=(5, 0))
+            self.widgets[key].append(btn)
+        self.row += 1
+
+    def refresh(self, i):
+        self.widgets["pick"][1]["values"] = [g["name"] for g in self.items] + [
+            "＋ 新环境"
+        ]
+        self.widgets["pick"][1].current(i)
+        self.load()
+
+    def load(self, event=None):
+        self.index = self.widgets["pick"][1].current()
+        g = self.items[self.index] if self.index < len(self.items) else {}
+        for k, v in self.fields.items():
+            if k != "pick":
+                v.set(g.get(k, ""))
+        self.fields["kind"].set(
+            next(k for k, v in KINDS.items() if v == g.get("kind", "official"))
+        )
+        self.fields["board"].set(
+            next(k for k, v in BOARDS.items() if v == g.get("board", "off"))
+        )
+        self.fields["adapter"].set(
+            next((k for k, v in self.adapters.items() if v == g.get("adapter")), "")
+        )
+        self.hosts.delete("1.0", "end")
+        self.hosts.insert(
+            "1.0",
+            "\n".join(
+                "  ".join((h["ip"], h["alias"], h["user"])).rstrip()
+                for h in g.get("hosts", [])
+            ),
+        )
+        self.kind()
+
+    def new(self):
+        self.refresh(len(self.items))
+
+    def kind(self, event=None):
+        kind = KINDS[self.fields["kind"].get()]
+        enabled = {
+            "official": {"profile", "adapter"},
+            "uvpn": {"port", "password", "pin"},
+            "unispoke": {"port", "password", "server_name", "ca"},
+        }[kind]
+        for key in (
+            "profile",
+            "adapter",
+            "port",
+            "password",
+            "pin",
+            "server_name",
+            "ca",
+        ):
+            for w in self.widgets[key]:
+                if key in enabled:
+                    w.grid()
+                else:
+                    w.grid_remove()
+        if event or not self.fields["exe"].get():
+            self.fields["exe"].set(locate(kind))
+        if event:
+            self.fields["password"].set("")
+        self.hint.configure(
+            text={
+                "official": "先在官方客户端保存连接。选择连接可自动填网关，也可只填网关来匹配。密码和验证只在 UniVPN 输入。请选择实际承载内网的虚拟网卡。",
+                "uvpn": "先核对网关证书指纹（64 位十六进制）。新环境需填写密码，更新同一账号时留空保留原密码。",
+                "unispoke": "用网关证书中的 DNS 名作 TLS 服务名；私有 CA 请选择可信 PEM。更新同一账号时留空保留密码。",
+            }[kind]
+        )
+
+    def choose(self, event=None):
+        profile = self.fields["profile"].get()
+        self.fields["gateway"].set(self.sites[profile])
+        if not self.fields["name"].get():
+            import re
+
+            self.fields["name"].set(
+                re.sub(r"[^\w .()-]", "_", profile)[:24].lstrip("-")
+            )
+
+    def form(self):
+        v = {k: x.get().strip() for k, x in self.fields.items() if k != "password"}
+        kind = KINDS[v["kind"]]
+        exe = Path(v["exe"].strip('"'))
+        if not exe.is_file() or exe.name.lower() not in cfg.BINARIES[kind]:
+            raise ValueError("请选择 " + " 或 ".join(cfg.BINARIES[kind]))
+        g = dict(
+            name=v["name"],
+            kind=kind,
+            user=v["user"],
+            gateway=v["gateway"],
+            board=BOARDS[v["board"]],
+            exe=str(exe.resolve()),
+        )
+        old = self.items[self.index] if self.index < len(self.items) else {}
+        if kind == "official":
+            g["profile"] = cfg.match_site(g["gateway"], v["profile"], cfg.sites())
+            if v["adapter"] not in self.adapters:
+                raise ValueError(
+                    "请选择 UniVPN 实际使用的虚拟网卡。可先连接 UniVPN 再打开配置。"
+                )
+            g["adapter"] = self.adapters[v["adapter"]]
+        else:
+            if not v["port"].isdecimal():
+                raise ValueError("请输入本机 SOCKS5 端口")
+            g["port"] = int(v["port"])
+            if kind == "uvpn":
+                g["pin"] = v["pin"].replace(":", "").lower()
+            else:
+                g.update(ca=v["ca"], server_name=v["server_name"])
+                if g["ca"] and not Path(g["ca"]).is_file():
+                    raise ValueError("未找到 CA 文件")
+        same = bool(old) and cfg.identity(g) == cfg.identity(old)
+        if kind != "official":
+            if self.fields["password"].get():
+                cfg.set_secret(g, cfg.identity(g), self.fields["password"].get())
+            elif same:
+                g["secret"] = old["secret"]
+        g["hosts"] = parse_hosts(
+            self.hosts.get("1.0", "end"), old["hosts"] if same else []
+        )
+        return g
+
+    def save(self, silent=False):
+        try:
+            if (cfg.groups() if cfg.CONFIG.exists() else []) != self.items:
+                raise ValueError("配置已在其他窗口更改，请关闭后重新打开。")
+            g = self.form()
+            items = self.items.copy()
+            items[self.index : self.index + 1] = [g]
+            cfg.save(cfg.CONFIG, cfg.validate(items))
+            self.items = items
+            self.refresh(self.index)
+            shortcuts(self.startup.get())
+            if not silent:
+                messagebox.showinfo(
+                    "已保存", "本机配置已保存。通过桌面 UniVPN Panel 打开。"
+                )
+            return True
+        except Exception as e:
+            messagebox.showerror(
+                "未完成", str(e) if isinstance(e, ValueError) else type(e).__name__
+            )
+            return False
+
+    def ssh(self):
+        if not self.save(True):
+            return
+        g = self.items[self.index]
+        addr = simpledialog.askstring(
+            "SSH 密码",
+            "填写已列出的单台服务器 IP。留空为本组所有已填 SSH 用户名的服务器设置相同密码。",
+        )
+        if addr is None:
+            return
+        selected = [
+            h
+            for h in g["hosts"]
+            if h["user"] and (not addr.strip() or h["ip"] == addr.strip())
+        ]
+        if not selected:
+            return messagebox.showwarning("无匹配", "请先为目标机器填写 SSH 用户名。")
+        value = simpledialog.askstring(
+            "SSH 密码",
+            f"为 {len(selected)} 台设置 SSH 密码，留空删除密码。仅保存在本机。",
+            show="●",
+        )
+        if value is None:
+            return
+        if value and value != simpledialog.askstring(
+            "确认密码", "请再次输入", show="●"
+        ):
+            return messagebox.showwarning("未保存", "两次输入不同。")
+        if cfg.groups() != self.items:
+            return messagebox.showwarning("未保存", "配置已更改，请重新打开。")
+        for h in selected:
+            if value:
+                cfg.set_secret(h, cfg.identity(g, h), value)
+            else:
+                h.pop("secret", None)
+        cfg.save(cfg.CONFIG, self.items)
+        messagebox.showinfo(
+            "已保存", "SSH 密码设置已更新。查询前请先独立核对各服务器的 SSH 主机密钥。"
+        )
+
+    def delete(self):
+        if self.index >= len(self.items):
+            return
+        if len(self.items) == 1:
+            return messagebox.showinfo(
+                "保留一个环境", "请先添加替代环境，或按 README 完整移除。"
+            )
+        if cfg.groups() != self.items:
+            return messagebox.showwarning("未保存", "配置已更改，请重新打开。")
+        if messagebox.askyesno(
+            "删除环境", "同时移除该环境的本地密码配置，不会断开客户端。"
+        ):
+            self.items.pop(self.index)
+            cfg.save(cfg.CONFIG, self.items)
+            self.refresh(0)
+
+    def launch(self):
+        if self.save(True):
+            subprocess.Popen(
+                [
+                    str(Path(sys.executable).with_name("pythonw.exe")),
+                    "-I",
+                    "-B",
+                    cfg.ROOT / "watch.py",
+                ],
+                creationflags=cfg.CWD_FLAGS,
+            )
+            self.win.destroy()
+
+    @staticmethod
+    def shortcut(startup):
+        import win32com.client
+
+        shell = win32com.client.Dispatch("WScript.Shell")
+        return (
+            Path(shell.SpecialFolders("Startup" if startup else "Desktop"))
+            / "UniVPN Panel.lnk"
+        )
+
+
+def shortcuts(startup):
+    import win32com.client
+
+    shell = win32com.client.Dispatch("WScript.Shell")
+    for boot in (False, True):
+        path = Editor.shortcut(boot)
+        link = shell.CreateShortcut(str(path))
+        if path.exists() and Path(link.WorkingDirectory) != cfg.ROOT:
+            raise ValueError("快捷方式同名冲突，请先检查旧安装")
+        if boot and not startup:
+            if path.exists():
+                path.unlink()
+            continue
+        link.TargetPath = str(Path(sys.executable).with_name("pythonw.exe"))
+        link.WorkingDirectory = str(cfg.ROOT)
+        link.Arguments = f'-I -B "{cfg.ROOT / "watch.py"}"' + (
+            " --silent" if boot else ""
+        )
+        link.IconLocation = str(cfg.ROOT / "vpn.ico") + ",0"
+        link.Save()
+
+
+if __name__ == "__main__":
+    root = Tk()
+    root.option_add("*Font", ("Microsoft YaHei UI", 10))
+    ttk.Style().theme_use("vista")
+    try:
+        Editor(root)
+    except Exception as exc:
+        messagebox.showerror(
+            "无法载入本机配置", type(exc).__name__ + "，请参阅 README 的排障说明。"
+        )
+        raise
+    root.mainloop()
