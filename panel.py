@@ -14,6 +14,7 @@ import reliability as health
 
 import profiles as cfg
 import clients
+import metrics, coexist
 import runtime, sshbridge, quality, tray, sqlite3
 import psutil
 
@@ -70,10 +71,33 @@ events = load("history.json", [])
 # Reordering or editing profiles must never inherit another gateway's permissions.
 saved = load("options.json", {})
 keys = [cfg.tunnel_key(g) for g in GROUPS]
+
+
+def rule(value):
+    if type(value) == int:
+        value = {"threshold": value}
+    if not isinstance(value, dict):
+        return None
+    count, minutes, minimum = (
+        value.get("threshold"),
+        value.get("minutes", 0),
+        value.get("minimum", 0),
+    )
+    if not all(type(x) == int for x in [count, minutes, minimum]):
+        return None
+    if (
+        count not in range(9)
+        or minutes not in (0, 5, 10, 15, 30)
+        or minimum not in range(1025)
+    ):
+        return None
+    return dict(threshold=count, minutes=minutes, minimum=minimum)
+
+
 alerts = {
-    k: v
+    k: rule(v)
     for k, v in load("alerts.json", {}).items()
-    if k in keys and type(v) == int and 1 <= v <= 8
+    if k in keys and rule(v) and rule(v)["threshold"]
 }
 quality_path = DATA / "quality.db"
 aliases = {}
@@ -396,7 +420,7 @@ def stream(p, request, ready):
             ready.set()
 
 
-def notify(i, kind="otp"):
+def notify(i, kind="otp", detail=""):
     try:
         subprocess.Popen(
             [
@@ -408,7 +432,7 @@ def notify(i, kind="otp"):
                 "Hidden",
                 "-File",
                 ROOT / "notify.ps1",
-                NAMES[i],
+                NAMES[i] + detail,
                 kind,
             ],
             creationflags=cfg.CWD_FLAGS,
@@ -600,7 +624,8 @@ def snapshot():
         dict(
             n,
             hosts=[dict(h, ssh=aliases.get((i, j))) for j, h in enumerate(n["hosts"])],
-            threshold=alerts.get(keys[i], 0),
+            threshold=alerts.get(keys[i], {}).get("threshold", 0),
+            watch=alerts.get(keys[i]),
             stats=health.summary(policy(i), stamp),
             since=policy(i)["since"],
             retry=max(policy(i)["next"], health.cooldown(policy(i), stamp, kind(i))),
@@ -682,12 +707,13 @@ def diagnose(i):
 
 
 def check_capacity(i, threshold, rows):
+    settings = rule(threshold)
     for row in rows:
         if row["id"] != i or row.get("pending") or row.get("error"):
             continue
-        cards = row.get("cards", "")
-        if cards.count("F") >= threshold:
-            return row["ip"], cards.count("F")
+        ids = metrics.matching(row, settings["minutes"], settings["minimum"])
+        if len(ids) >= settings["threshold"]:
+            return row["ip"], len(ids)
 
 
 def background(stop):
@@ -734,7 +760,7 @@ def background(stop):
                         del alerts[key]
                         save("alerts.json", alerts)
                         log(i, f"{ip} 有 {free} 张空闲卡，已结束本次提醒")
-                        notify(i, "free")
+                        notify(i, "free", f" · {ip} · {free} 张")
         except Exception as exc:
             log(-1, "后台检查异常 · " + type(exc).__name__)
             stop.wait(30)
@@ -785,7 +811,7 @@ def api(action, body):
         return {"ok": True}
     i = body.get("id")
     if action == "idle":
-        if body.get("mode") not in ("view", "refresh", "poll"):
+        if body.get("mode") not in ("view", "refresh", "poll", "monitor"):
             raise ValueError()
         with lock:
             if cfg.digest(cfg.groups()) != REVISION:
@@ -813,16 +839,22 @@ def api(action, body):
     if type(i) != int or i not in IDS:
         return
     if action == "diagnose":
-        return {"ok": True, "message": diagnose(i)}
+        text = diagnose(i)
+        try:
+            extra = coexist.report(GROUPS[i], set(SOCKS))
+        except Exception:
+            extra = "系统代理或网卡信息不可用，请检查 Windows 网络设置。"
+        return {"ok": True, "message": text + "\n\n" + extra}
     if action == "quality":
         days = body.get("days")
         if days not in (1, 7) or type(days) != int:
             raise ValueError()
         return quality.history(quality_path, keys[i], int(now()), days)
     if action == "alert":
-        threshold = body.get("threshold")
-        if type(threshold) != int or not 0 <= threshold <= 8:
+        selection = rule(body)
+        if not selection:
             raise ValueError()
+        threshold = selection["threshold"]
         with lock:
             if threshold and (
                 not state[i]["inventory"]
@@ -830,7 +862,7 @@ def api(action, body):
             ):
                 return {"ok": False, "message": "请先启用 NPU 查询并填写 SSH 用户名"}
             if threshold:
-                alerts[keys[i]] = threshold
+                alerts[keys[i]] = selection
             else:
                 alerts.pop(keys[i], None)
             save("alerts.json", alerts)
@@ -858,7 +890,13 @@ def api(action, body):
             ):
                 return {"ok": False, "message": "SSH 尚未就绪，请立即检测"}
         try:
-            sshbridge.terminal(aliases[i, j])
+            if body.get("resume") is True:
+                sshbridge.terminal(
+                    aliases[i, j],
+                    sshbridge.target_key(GROUPS[i], GROUPS[i]["hosts"][j]),
+                )
+            else:
+                sshbridge.terminal(aliases[i, j])
         except (ValueError, OSError) as exc:
             return {
                 "ok": False,

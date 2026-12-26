@@ -12,7 +12,7 @@ import panel
 import paramiko
 
 logging.getLogger("paramiko").setLevel(logging.CRITICAL)
-COMMAND = "LC_ALL=C timeout 12s nice -n 15 npu-smi info"
+from metrics import COMMAND, host, devices
 
 
 def dial(ip, port):
@@ -152,7 +152,14 @@ def sample(job):
         elif not panel.owned(i, panel.owner(i, links)):
             return {"error": "代理未就绪"}
         data = query(i, ip)
-        return {"cards": parse(data, panel.GROUPS[i]["board"])}
+        table, _, system = data.partition("__HOST__")
+        layout = panel.GROUPS[i]["board"]
+        result = dict(host=host(system))
+        try:
+            result.update(cards=parse(table, layout), devices=devices(table, layout))
+        except (ValueError, IndexError):
+            result["error"] = "NPU 数据不完整"
+        return result
     except paramiko.AuthenticationException:
         return {"error": "认证失败"}
     except paramiko.BadHostKeyException:

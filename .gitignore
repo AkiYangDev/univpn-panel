@@ -36,3 +36,6 @@
 !/tray.py
 !/quality.py
 !/sharing.py
+!/metrics.py
+!/session.py
+!/coexist.py

@@ -16,6 +16,7 @@ if __name__ == "__main__":
         "official",
         "idle_worker",
         "sshbridge",
+        "session",
     ):
         sys.exit(2)
     runpy.run_module(mode, run_name="__main__")

@@ -64,13 +64,15 @@ def generate(groups):
     return aliases
 
 
-def terminal(alias):
+def terminal(alias, session_key=None):
     ssh = Path(os.environ["SystemRoot"]) / "System32/OpenSSH/ssh.exe"
     if not ssh.is_file():
         raise ValueError("请在 Windows 可选功能中安装 OpenSSH 客户端")
     wt = Path(os.environ["LOCALAPPDATA"]) / "Microsoft/WindowsApps/wt.exe"
     args = [str(ssh), "-F", str(cfg.DATA / "ssh_config"), alias]
-    if wt.is_file() and ";" not in str(cfg.DATA):
+    if session_key:
+        args = runtime.command("session", session_key, console=True)
+    if wt.is_file() and not any(";" in arg for arg in args):
         try:
             subprocess.Popen([str(wt), "new-tab", *args], creationflags=cfg.CWD_FLAGS)
             return

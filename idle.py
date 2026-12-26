@@ -5,7 +5,7 @@ import subprocess
 import threading
 import time
 
-import runtime
+import runtime, metrics
 
 TTL = 300
 MIN_REFRESH = 60
@@ -31,7 +31,7 @@ class Inventory:
 
     def view(self, nodes, mode, group=None):
         if (
-            mode not in ("view", "refresh", "poll", "watch")
+            mode not in ("view", "refresh", "poll", "watch", "monitor")
             or group is not None
             and (type(group) is not int or group not in range(len(nodes)))
         ):
@@ -58,6 +58,10 @@ class Inventory:
                         and (h["ms"] or 0) > 0
                     )
                     row = dict(ip=h["ip"], alias=h["alias"], id=i)
+                    if not online:
+                        self.cache.pop(job, None)
+                        if job in self.jobs:
+                            self.dropped.add(job)
                     if self.configured is not None and job not in self.configured:
                         row["error"] = "缺 SSH 用户名"
                     elif not online:
@@ -70,9 +74,15 @@ class Inventory:
                         else:
                             row["error"] = "未采集"
                         selected = group is None or i == group
+                        if mode in ("monitor", "watch") and old.get("error") in (
+                            "认证失败",
+                            "主机密钥变化",
+                        ):
+                            selected = False
+                            row.update(old)
                         if selected and (
                             not valid
-                            or mode in ("refresh", "watch")
+                            or mode in ("refresh", "watch", "monitor")
                             and age >= MIN_REFRESH
                         ):
                             order.append(job)
@@ -121,7 +131,10 @@ class Inventory:
                 key = tuple(key)
                 inflight.remove(key)
                 with self.lock:
-                    self.cache[key] = dict(result, at=int(time.time()))
+                    if key not in self.dropped:
+                        self.cache[key] = metrics.add_sample(
+                            self.cache.get(key), result, int(time.time())
+                        )
                     self.jobs.remove(key)
             proc.stdin.close()
             proc.wait(timeout=4)

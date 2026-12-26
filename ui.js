@@ -26,7 +26,7 @@ async function api(name, body = {}) {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Panel': key || '' },
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(name === 'open' ? 21000 : 6000),
+      signal: AbortSignal.timeout(['open', 'diagnose'].includes(name) ? 24000 : 6000),
     });
   } catch {
     throw Error('无法连接本机面板，请用桌面快捷方式或 start.cmd 重新打开。');
@@ -419,7 +419,7 @@ $('servers').onclick = (e) => {
         '还未配置 SSH',
         '打开「管理本机配置」，按 IP、别名、SSH 用户名的顺序填写这一行，再保存。',
       );
-    return act('ssh', { id, host });
+    return act('ssh', { id, host, resume: $('resumeSSH').checked });
   }
   copy(b.dataset.ip || b.dataset.alias);
 };
@@ -529,6 +529,25 @@ let idleView = false,
   lastPaint = '';
 const chipClass = { F: 'F', B: 'B', '!': 'alarm', '?': 'unknown' };
 const chipName = { F: '空闲', B: '占用', '!': '告警', '?': '未知' };
+function criteria() {
+  return {
+    minutes: Number($('duration').value),
+    minimum: Math.min(1024, Math.max(0, Math.floor(Number($('hbm').value)))),
+    count: Number($('minCards').value),
+  };
+}
+function eligibleCards(r, rule) {
+  if (r.pending || r.error || !r.cards) return [];
+  const frames = r.frames || [[r.at, r.cards, (r.devices || []).map((m) => m.free)]];
+  const start = frames.at(-1)[0] - rule.minutes * 60;
+  const index = frames.findLastIndex((f) => f[0] <= start);
+  if (index < 0) return [];
+  return Array.from({ length: 8 }, (_, j) => j).filter((j) =>
+    frames
+      .slice(index)
+      .every(([, cards, mem]) => cards[j] === 'F' && (!rule.minimum || mem[j] >= rule.minimum * 1024)),
+  );
+}
 function describe(r) {
   const chips = Array.from(r.cards || '????????');
   const free = chips.filter((x) => x === 'F').length;
@@ -539,7 +558,66 @@ function describe(r) {
     ? '采集中'
     : r.error ||
       (alert ? '有告警' : unknown ? '未确认' : all ? '整机空闲' : free ? '部分空闲' : '已占用');
-  return { ...r, chips, free, all: all && !r.pending, label, alert, unknown };
+  return {
+    ...r,
+    chips,
+    free,
+    matches: eligibleCards(r, criteria()),
+    all: all && !r.pending,
+    label,
+    alert,
+    unknown,
+  };
+}
+const expandedMachines = new Set();
+const fmt = (value, unit = '') => (value == null ? '—' : value + unit);
+const gib = (value) => (value == null ? '—' : (value / 1024).toFixed(1));
+function resources(r) {
+  const host = r.host || {};
+  const used = (v) => (v ? gib(v[0]) + ' / ' + gib(v[1]) + ' GiB' : '—');
+  const disk = host.disk;
+  const rows = (r.devices || [])
+    .map(
+      (m, i) =>
+        '<tr><th>' +
+        i +
+        '</th><td>' +
+        fmt(m.util, '%') +
+        '</td><td>' +
+        gib(m.used) +
+        ' / ' +
+        gib(m.total) +
+        '</td><td>' +
+        gib(m.free) +
+        '</td><td>' +
+        fmt(m.watts, ' W') +
+        '</td><td>' +
+        fmt(m.temp, ' °C') +
+        '</td></tr>',
+    )
+    .join('');
+  const id = r.id + '-' + r.ip;
+  return (
+    '<details class="resource" data-machine="' +
+    id +
+    '" ' +
+    (expandedMachines.has(id) ? 'open' : '') +
+    '><summary>CPU ' +
+    fmt(host.cpu, '%') +
+    '　内存 ' +
+    used(host.ram) +
+    '　根分区 ' +
+    (disk ? used([disk[1], disk[0]]) : '—') +
+    '<b>每卡详情</b>' +
+    icon('down') +
+    '</summary>' +
+    (rows
+      ? '<table><thead><tr><th>物理卡</th><th>利用率</th><th>显存已用 / 总量 (GiB)</th><th>剩余 GiB</th><th>功耗</th><th>温度</th></tr></thead><tbody>' +
+        rows +
+        '</tbody></table>'
+      : '') +
+    '<p>双芯片卡的显存相加，利用率、功耗与温度取已报告的最大值。缺少读数时显示 —。</p></details>'
+  );
 }
 function deviceRow(r) {
   const color =
@@ -557,6 +635,7 @@ function deviceRow(r) {
       (chip, j) =>
         '<span class="' +
         chipClass[chip] +
+        (r.matches.includes(j) && $('filterMatch').checked ? ' matched' : '') +
         '" title="卡 ' +
         j +
         ' · ' +
@@ -570,7 +649,17 @@ function deviceRow(r) {
         '</span>',
     )
     .join('');
-  const info = r.pending ? '正在查询…' : r.at ? clock(r.at) : '';
+  const accumulating =
+    criteria().minutes > 0 &&
+    r.frames?.length &&
+    r.frames.at(-1)[0] - r.frames[0][0] < criteria().minutes * 60;
+  const info = r.pending
+    ? '正在查询…'
+    : accumulating
+      ? '已采 ' + Math.floor((r.frames.at(-1)[0] - r.frames[0][0]) / 60) + ' 分钟'
+      : r.at
+        ? clock(r.at)
+        : '';
   return (
     '<div class="machine"><button class="address" data-ip="' +
     r.ip +
@@ -591,22 +680,26 @@ function deviceRow(r) {
     (!r.pending && r.cards ? r.free + ' / 8' : '—') +
     '</span><time>' +
     info +
-    '</time></div>'
+    '</time></div>' +
+    (r.host || r.devices ? resources(r) : '')
   );
 }
 function paintIdle() {
   if (!snapshot || !latest) return;
   const signature = JSON.stringify([
     snapshot.rows,
+    criteria(),
+    $('filterMatch').checked,
     filterFree,
     snapshot.busy,
-    latest.nodes.map((n) => n.threshold),
+    latest.nodes.map((n) => n.watch),
   ]);
   if (signature === lastPaint) return;
   lastPaint = signature;
   const rows = snapshot.rows.map(describe);
   const disabled = !latest.nodes.some((n) => n.inventory !== false);
   $('setupIdle').hidden = !disabled;
+  $('filters').hidden = disabled;
   for (const el of document.querySelectorAll('#inventory .key,#inventory footer,#only,#freeStats'))
     el.hidden = disabled;
   $('scan').disabled = disabled || snapshot.busy;
@@ -615,6 +708,9 @@ function paintIdle() {
     $('pools').replaceChildren();
     return;
   }
+  const rule = criteria();
+  const matchCount = rows.filter((r) => r.matches.length >= rule.count).length;
+  $('matchCount').textContent = matchCount + ' 台符合';
   const ready = rows.filter((r) => r.all).length;
   const waiting = rows.filter((r) => r.pending).length;
   const unknown = rows.filter((r) => !r.pending && r.unknown).length;
@@ -632,6 +728,8 @@ function paintIdle() {
       let list = rows.filter((r) => r.id === i);
       const free = list.filter((r) => r.all).length,
         total = list.length;
+      if ($('filterMatch').checked) list = list.filter((r) => r.matches.length >= rule.count);
+      const watch = latest.nodes[i].watch;
       if (filterFree) list = list.filter((r) => r.all);
       list.sort((a, b) => Number(b.all) - Number(a.all) || b.free - a.free);
       return (
@@ -642,6 +740,13 @@ function paintIdle() {
         ' / ' +
         total +
         ' 空闲</span>' +
+        (watch
+          ? '<span class="watchRule">提醒中 · ' +
+            watch.minutes +
+            ' 分钟 · 每卡 ≥ ' +
+            watch.minimum +
+            ' GiB</span>'
+          : '') +
         '<select class="watchCards" aria-label="' +
         esc(title) +
         ' 空闲提醒" data-watch="' +
@@ -671,7 +776,9 @@ function paintIdle() {
         icon('refresh') +
         '</button></div>' +
         (list.map(deviceRow).join('') ||
-          '<p class="empty">' + (waiting ? '等待采集结果' : '暂无整机空闲') + '</p>') +
+          '<p class="empty">' +
+            (waiting ? '等待采集结果' : '暂无匹配的机器。连续空闲需要多次采样，可开启「每分钟采集」。') +
+            '</p>') +
         '</article>'
       );
     })
@@ -691,6 +798,10 @@ async function loadIdle(mode, id = null) {
   try {
     const data = await api('idle', { mode, id });
     if (mode === 'refresh' && !data.busy) toast('已保留近期结果，未发起新查询');
+    if ($('monitor').checked && data.rows.some((r) => ['认证失败', '主机密钥变化'].includes(r.error))) {
+      $('monitor').checked = false;
+      toast('检测到认证或主机密钥异常，已关闭每分钟采集');
+    }
     snapshot = data;
     if (idleView) paintIdle();
   } catch (e) {
@@ -698,7 +809,10 @@ async function loadIdle(mode, id = null) {
   } finally {
     idleBusy = false;
     if (idleView && !document.hidden)
-      timer = setTimeout(() => loadIdle('poll'), snapshot?.busy ? 1100 : 15000);
+      timer = setTimeout(
+        () => loadIdle($('monitor').checked && !snapshot?.busy ? 'monitor' : 'poll'),
+        snapshot?.busy ? 1100 : 15000,
+      );
   }
 }
 function changeView(target) {
@@ -716,6 +830,7 @@ function changeView(target) {
     : !!latest?.scanning;
   $('scan').classList.toggle('working', $('scan').disabled);
   clearTimeout(timer);
+  if (!idleView) $('monitor').checked = false;
   if (idleView) {
     paintIdle();
     loadIdle('view');
@@ -789,6 +904,7 @@ $('pools').onchange = async (e) => {
   const id = Number(el.dataset.watch),
     threshold = Number(el.value);
   const previous = latest.nodes[id].threshold || 0;
+  const { minutes, minimum } = criteria();
   if (
     threshold &&
     !confirm(
@@ -796,14 +912,18 @@ $('pools').onchange = async (e) => {
         latest.nodes[id].name +
         '」？关闭网页后仍会检查，找到单机至少 ' +
         threshold +
-        ' 张空闲卡时通知一次并停止。',
+        ' 张空闲卡，连续 ' +
+        minutes +
+        ' 分钟每卡剩余至少 ' +
+        minimum +
+        ' GiB 时通知一次并停止。',
     )
   ) {
     el.value = previous;
     return;
   }
   el.disabled = true;
-  await act('alert', { id, threshold });
+  await act('alert', { id, threshold, minutes, minimum });
   el.value = latest.nodes[id].threshold || 0;
   el.disabled = false;
 };
@@ -885,3 +1005,22 @@ async function loadQuality(force = false) {
     if (ticket === series) $('metrics').textContent = '读取失败，请检查本机数据目录或稍后重试';
   }
 }
+
+$('pools').addEventListener(
+  'toggle',
+  (e) => {
+    const el = e.target;
+    if (!el.matches('.resource')) return;
+    if (el.open) expandedMachines.add(el.dataset.machine);
+    else expandedMachines.delete(el.dataset.machine);
+  },
+  true,
+);
+for (const id of ['duration', 'hbm', 'minCards', 'filterMatch']) $(id).oninput = paintIdle;
+$('monitor').onchange = () => {
+  if ($('monitor').checked) {
+    if (!confirm('仅在本页可见时，每分钟通过 SSH 采集一次资源状态。继续吗？'))
+      $('monitor').checked = false;
+    else loadIdle('monitor');
+  }
+};

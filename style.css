@@ -1120,3 +1120,95 @@ html {
     padding-right: 3px;
   }
 }
+#explain {
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+  line-height: 1.7;
+}
+#notice {
+  width: min(560px, 90vw);
+}
+input[type='checkbox'] {
+  accent-color: var(--accent);
+  margin: 0;
+  cursor: pointer;
+}
+.resume,
+#filters,
+#filters label {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+}
+.resume {
+  margin: 1px 0 14px;
+  color: var(--muted);
+}
+#filters {
+  padding: 12px 14px;
+  background: var(--wash);
+  gap: 15px 22px;
+  flex-wrap: wrap;
+  margin-bottom: 18px;
+  border-radius: 6px;
+}
+#filters select,
+#hbm {
+  padding: 4px 6px;
+  font-size: 13px;
+  border: 1px solid var(--rule);
+  border-radius: 4px;
+  background: white;
+}
+#hbm {
+  width: 65px;
+}
+.monitoring {
+  margin-left: auto;
+}
+#matchCount,
+.watchRule {
+  color: var(--accent);
+}
+.resource {
+  padding: 0 14px;
+  border-bottom: 1px solid var(--rule);
+  font-size: 13px;
+  color: var(--muted);
+}
+.resource summary {
+  min-height: 32px;
+}
+.resource summary b {
+  color: var(--accent);
+}
+.resource table {
+  border-collapse: collapse;
+  width: 100%;
+  text-align: right;
+  margin: 10px 0;
+  color: var(--ink);
+}
+.resource :is(th, td) {
+  padding: 6px 10px;
+}
+.resource th:first-child {
+  text-align: left;
+}
+.resource thead,
+.resource tr:nth-child(even) {
+  background: var(--wash);
+}
+.resource p {
+  padding-bottom: 14px;
+}
+.machine:has(+ .resource) {
+  border: none;
+}
+.matched {
+  outline: 1px solid var(--accent);
+}
+.pooltop {
+  flex-wrap: wrap;
+}

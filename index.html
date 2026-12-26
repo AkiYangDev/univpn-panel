@@ -66,6 +66,9 @@
             <span id="stats"></span>
           </div>
           <div id="grid"></div>
+          <label class="resume" title="需要远端安装 tmux。新开的终端断线后会尝试接回原会话"
+            ><input id="resumeSSH" type="checkbox" /> SSH 断线恢复 · tmux</label
+          >
           <button id="configure">管理本机配置</button>
           <button id="stop">退出后台巡检</button>
         </aside>
@@ -105,6 +108,35 @@
           <span id="freeStats"></span>
           <button id="only" aria-pressed="false">只看整机空闲</button>
         </div>
+        <div id="filters">
+          <label
+            >每台至少
+            <select id="minCards">
+              <option value="1">1 张</option>
+              <option value="2">2 张</option>
+              <option value="3">3 张</option>
+              <option value="4">4 张</option>
+              <option value="5">5 张</option>
+              <option value="6">6 张</option>
+              <option value="7">7 张</option>
+              <option value="8">8 张</option>
+            </select></label
+          >
+          <label
+            >连续空闲
+            <select id="duration">
+              <option value="0">当前</option>
+              <option value="5">5 分钟</option>
+              <option value="10">10 分钟</option>
+              <option value="15">15 分钟</option>
+              <option value="30">30 分钟</option>
+            </select></label
+          >
+          <label>每卡剩余 <input id="hbm" type="number" min="0" max="1024" value="0" /> GiB</label>
+          <label><input type="checkbox" id="filterMatch" /> 仅看符合</label>
+          <b id="matchCount"></b>
+          <label class="monitoring"><input type="checkbox" id="monitor" /> 每分钟采集</label>
+        </div>
         <div class="key">
           <span id="progress"></span><span class="F">空闲</span><span class="B">占用</span
           ><span class="alarm">告警</span><span class="unknown">未知</span>
@@ -119,7 +151,7 @@
         </div>
         <div id="pools"></div>
         <footer>
-          未开提醒时按需采集，结果保留 5
+          连续空闲按采样判断，漏采超过 6 分钟重新计时。结果保留 5
           分钟。整机空闲要求全部物理卡健康、无进程且利用率为零，双芯片机型同时检查每张卡的两颗芯片。
         </footer>
       </section>

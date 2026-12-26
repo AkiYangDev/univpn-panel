@@ -9,7 +9,7 @@ for name in ("bcrypt","cffi","comtypes","cryptography","invoke","paramiko","psut
         if ".dist-info/" in str(f) and f.name.lower().startswith(("license","copying","notice")):
             notices.append((str(dist.locate_file(f)), "licenses/"+name+"/"+str(f.parent)))
 a = Analysis(['launcher.py'], datas=notices+[(x,'.') for x in ('index.html','ui.js','style.css','vpn.ico','notify.ps1')],
-    hiddenimports=['watch','configure','panel','official','idle_worker','sshbridge','tray','win32timezone'],
+    hiddenimports=['watch','configure','panel','official','idle_worker','sshbridge','session','tray','win32timezone'],
     excludes=['pytest','numpy','matplotlib','IPython'])
 pyz = PYZ(a.pure)
 def entry(name, console):

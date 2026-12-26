@@ -560,3 +560,94 @@ class DesktopFeatures(unittest.TestCase):
             callback = register.call_args.args[0].lpfnWndProc[tray.c.WM_APP + 8]
             callback(10, 0, 0, tray.c.WM_RBUTTONUP)
             action.assert_called_once_with("connect", {"id": 0})
+
+
+class ResourceTests(unittest.TestCase):
+    def test_host_metrics(self):
+        import metrics
+
+        d = metrics.host(
+            "cpu 100 0 50 700 0 0 0 0\nMemTotal: 102400\nMemAvailable: 25600\nroot 204800 102400 102400\ncpu 110 0 60 780 0 0 0 0\n"
+        )
+        self.assertEqual(d, dict(cpu=20.0, ram=[75, 100], disk=[200, 100, 100]))
+
+    def test_hbm(self):
+        import metrics
+
+        d = metrics.devices(board(0).replace("- 40 0 / 0", "123.5 45 0 / 0"), "dual")[0]
+        self.assertEqual(
+            d, dict(util=0, temp=45, watts=123.5, used=6400, total=131072, free=124672)
+        )
+        m = metrics.devices(board(1), "single")[0]
+        self.assertEqual(m["free"], 93504)
+        self.assertNotIn("temp", m)
+
+    def test_same_cards_and_hbm_over_ten_minutes(self):
+        import metrics
+
+        def frame(prev, t, cards, free=65536):
+            return metrics.add_sample(
+                prev, dict(cards=cards, devices=[dict(free=free)] * 8), t
+            )
+
+        a = frame(None, 1000, "FFBBBBBB")
+        b = frame(a, 1300, "BFFBBBBB")
+        self.assertEqual(metrics.matching(b, 10, 60), [])
+        c = frame(b, 1600, "FFBBBBBB")
+        self.assertEqual(metrics.matching(c, 10, 60), [1])
+        self.assertEqual(metrics.matching(c, 10, 65), [])
+        self.assertEqual(metrics.matching(frame(c, 1961, "FFFFFFFF"), 10, 1), [])
+        self.assertEqual(metrics.matching(frame(c, 1900, "FFFFFFFF", 1024), 10, 60), [])
+        self.assertEqual(
+            metrics.matching(metrics.add_sample(c, dict(error="missing"), 1800), 10, 1),
+            [],
+        )
+        self.assertIsNone(panel.rule(dict(threshold=1, minutes=-1)))
+        self.assertIsNone(panel.rule(dict(threshold=1, minimum=True)))
+
+    def test_coexist(self):
+        import coexist
+
+        text = coexist.analyse(
+            7,
+            "http=localhost:12001",
+            "https://example.org/univpn.pac",
+            {12001},
+            set(),
+            True,
+            "Clash TUN",
+            2,
+            False,
+        )
+        for phrase in ("未发现", "共用", "PAC", "分流", "2 台"):
+            self.assertIn(phrase, text)
+        self.assertNotIn("example.org", text)
+        self.assertNotIn(
+            "冲突", coexist.analyse(1, "", "", set(), set(), True, "LAN", 0, False)
+        )
+
+    def test_session_restores_only_after_authentication(self):
+        import session
+
+        for code, auth in [(0, True), (1, True), (255, False), (4294967295, False)]:
+            launch = Mock(return_value=(code, auth))
+            self.assertEqual(
+                session.run("a" * 64, lambda k: ("vpn-node", True, 100), launch), code
+            )
+            launch.assert_called_once()
+        for code in (255, 4294967295):
+            launch = Mock(side_effect=[(code, True), (0, True)])
+            read = Mock(
+                side_effect=[
+                    ("vpn-node", True, 100),
+                    ("vpn-node", False, 101),
+                    ("vpn-node", False, 103),
+                    ("vpn-node", True, 104),
+                ]
+            )
+            with patch("builtins.print"):
+                session.run("a" * 64, read, launch, Mock(), lambda: 105)
+            cmds = [c.args[0][-1] for c in launch.call_args_list]
+            self.assertIn("new-session", cmds[0])
+            self.assertIn("attach-session", cmds[1])
+            self.assertEqual(cmds[0].split()[-1], cmds[1].split()[-1])

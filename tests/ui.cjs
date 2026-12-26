@@ -89,6 +89,15 @@ const path = require('node:path');
                         ...h,
                         id: n.id,
                         at: stamp,
+                        host: { cpu: 12 + j, ram: [40960, 524288], disk: [524288, 163840, 360448] },
+                        devices: Array.from({ length: 8 }, (_, k) => ({
+                          util: 0,
+                          used: 4096,
+                          total: 65536,
+                          free: 61440,
+                          watts: 130 + k,
+                          temp: 36 + k,
+                        })),
                         cards: ['FFFFFFFF', 'BBBBBBBB', 'BBBFFFFF', 'FFFFFFBB', 'BBBBBBBB', 'FFFFFFFF'][
                           (j + n.id) % 6
                         ],
@@ -142,6 +151,19 @@ const path = require('node:path');
     assert.equal(await pg.locator('.machine').count(), 14);
     if (process.argv.includes('--screenshots'))
       await pg.screenshot({ path: 'docs/inventory.png', fullPage: true });
+    await pg.locator('.resource summary').first().click();
+    assert.equal(await pg.locator('.resource[open] tbody tr').count(), 8);
+    await pg.locator('.resource summary').first().click();
+    await pg.selectOption('#duration', '10');
+    await pg.check('#filterMatch');
+    assert.equal(await pg.locator('.machine').count(), 0);
+    await pg.selectOption('#duration', '0');
+    await pg.fill('#hbm', '61');
+    assert.equal(await pg.locator('.machine').count(), 0);
+    await pg.fill('#hbm', '60');
+    assert.ok((await pg.locator('.machine').count()) > 0);
+    await pg.fill('#hbm', '0');
+    await pg.uncheck('#filterMatch');
     await pg.click('#only');
     assert.equal(await pg.locator('.machine').count(), 3);
     assert.equal(await pg.locator('.watchCards').count(), 3);
