@@ -27,3 +27,5 @@
 !/.github/workflows/windows.yml
 !/notify.ps1
 !/.gitattributes
+!/docs/guide.md
+!/tests/ui.cjs

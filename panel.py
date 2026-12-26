@@ -23,7 +23,15 @@ PORT = cfg.PORT
 ORIGIN = cfg.ORIGIN
 GROUPS = cfg.groups()
 REVISION = cfg.digest(GROUPS)
-inventory = Inventory(REVISION)
+inventory = Inventory(
+    REVISION,
+    {
+        (i, j)
+        for i, g in enumerate(GROUPS)
+        for j, h in enumerate(g["hosts"])
+        if h.get("user")
+    },
+)
 IDS = range(len(GROUPS))
 NAMES = [g["name"] for g in GROUPS]
 GATES = [cfg.endpoint(g["gateway"]) for g in GROUPS]
@@ -97,6 +105,7 @@ def node(i):
     return dict(
         id=i,
         kind=kind(i),
+        inventory=GROUPS[i]["board"] != "off",
         name=NAMES[i],
         gate="%s:%s" % GATES[i],
         port=SOCKS[i],
@@ -192,14 +201,21 @@ def decision(link, ready, results):
 
 def check(i, links, pool):
     pid = owner(i, links)
-    linked = bool(bound(i, links))
+    connections = bound(i, links)
     if kind(i) == "official":
-        allowed = safe_routes(i) if any(owned(i, p) for p in bound(i, links)) else set()
+        linked = any(owned(i, p) for p in connections)
+        allowed = safe_routes(i) if linked else set()
     else:
-        allowed = set(IPS[i]) if owned(i, pid) else set()
+        listening = owned(i, pid)
+        linked = listening and pid in connections
+        allowed = set(IPS[i]) if listening else set()
     targets = [ip for ip in IPS[i] if ip in allowed]
     measured = dict(zip(targets, pool.map(partial(probe, port=SOCKS[i]), targets)))
     vals = [measured.get(ip) for ip in IPS[i]]
+    # Some clients establish a gateway socket only on the first SOCKS request.
+    # A successful SSH probe over the owned proxy also proves the path is live.
+    if kind(i) != "official" and any(v and v > 0 for v in vals):
+        linked = True
     phase = decision(linked, bool(targets), [v or -1 for v in vals])
     if (
         kind(i) == "official"
@@ -241,7 +257,9 @@ def observe(i, phase, link, vals, users, scheduled):
         at=stamp,
         fail=0 if good else n["fail"] + int(scheduled),
     )
-    for h, v in zip(n["hosts"], vals):
+    for j, (h, v) in enumerate(zip(n["hosts"], vals)):
+        if not link or not v or v < 0:
+            inventory.invalidate((i, j))
         h["ms"] = v
     restored = health.sample(r, stamp, good, scheduled)
     if restored:
@@ -298,7 +316,8 @@ def scan(ids=IDS, scheduled=True):
                         if n["phase"] != "检测异常":
                             log(i, "检测异常 · " + type(e).__name__)
                         n.update(phase="检测异常", at=int(now()), fail=0, link=False)
-                        for h in n["hosts"]:
+                        for j, h in enumerate(n["hosts"]):
+                            inventory.invalidate((i, j))
                             h["ms"] = None
                     continue
                 with lock:
@@ -622,10 +641,14 @@ def api(action, body):
                 interval=interval,
             )
     if action == "scan":
+        if "id" in body and (type(i) is not int or i not in IDS):
+            return {"ok": False, "message": "请选择有效的环境"}
         with lock:
-            if not scanning:
-                requests.update([i] if type(i) == int and i in IDS else IDS)
-                wake.set()
+            # A per-group scan may already be running. Coalesce the next requests.
+            requests.update([i] if i is not None else IDS)
+            wake.set()
+            if scanning:
+                return {"ok": True, "message": "本轮结束后会再次检测"}
         return {"ok": True}
     if type(i) != int or i not in IDS:
         return
@@ -637,13 +660,34 @@ def api(action, body):
             log(i, "已启用自动维护" if state[i]["auto"] else "已暂停自动维护，连接保留")
         return {"ok": True}
     if action == "connect":
-        return {"ok": start(i)}
-    if (
-        action == "otp"
-        and kind(i) == "uvpn"
-        and body.get("expiry") == state[i]["expiry"]
-    ):
-        return {"ok": submit(i, body.get("code", ""))}
+        with lock:
+            if start(i):
+                return {"ok": True, "message": NAMES[i] + " 正在检查连接"}
+            remaining = int(settings["last"][i]) + 60 - int(now())
+            if state[i]["busy"] or state[i]["otp"]:
+                reason = "请先完成本次登录"
+            elif state[i]["active"]:
+                reason = "代理仍在使用，已保留当前连接"
+            elif remaining > 0:
+                reason = f"请在 {remaining} 秒后重试"
+            elif kind(i) == "official" and any(
+                kind(j) == "official" and (n["link"] or n["busy"])
+                for j, n in enumerate(state)
+            ):
+                reason = "UniVPN 正在使用，已保留当前连接"
+            elif kind(i) == "uvpn" and any(
+                kind(j) == "uvpn" and n["busy"] for j, n in enumerate(state)
+            ):
+                reason = "请等待另一个 uvpn 环境完成登录"
+            else:
+                reason = "连接状态已变化，请重新检测"
+            return {"ok": False, "message": reason}
+    if action == "otp":
+        with lock:
+            valid = kind(i) == "uvpn" and body.get("expiry") == state[i]["expiry"]
+            if valid and submit(i, body.get("code", "")):
+                return {"ok": True, "message": "验证码已提交，正在等待网关响应"}
+            return {"ok": False, "message": "本次验证已结束，请检查连接状态"}
     if action == "open" and kind(i) == "official":
         return {
             "ok": True,

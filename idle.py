@@ -13,13 +13,21 @@ LEASE = 8
 
 
 class Inventory:
-    def __init__(self, revision=None):
+    def __init__(self, revision=None, configured=None):
+        self.configured = configured
+        self.dropped = set()
         self.revision = revision
         self.cache = {}
         self.jobs = set()
         self.until = 0
         self.busy = False
         self.lock = threading.Lock()
+
+    def invalidate(self, job):
+        with self.lock:
+            self.cache.pop(job, None)
+            if job in self.jobs:
+                self.dropped.add(job)
 
     def view(self, nodes, mode, group=None):
         if (
@@ -34,6 +42,8 @@ class Inventory:
             order = []
             rows = []
             for i, n in enumerate(nodes):
+                if not n.get("inventory", True):
+                    continue
                 for j, h in enumerate(n["hosts"]):
                     job = (i, j)
                     old = self.cache.get(job, {})
@@ -46,7 +56,9 @@ class Inventory:
                         and (h["ms"] or 0) > 0
                     )
                     row = dict(ip=h["ip"], alias=h["alias"], id=i)
-                    if not online:
+                    if self.configured is not None and job not in self.configured:
+                        row["error"] = "缺 SSH 用户名"
+                    elif not online:
                         row["error"] = "等待检测" if not n["at"] else "SSH 未就绪"
                     else:
                         if valid:
@@ -117,7 +129,7 @@ class Inventory:
             proc.wait(timeout=4)
         except Exception:
             with self.lock:
-                for key in self.jobs:
+                for key in self.jobs - self.dropped:
                     self.cache[key] = dict(error="采集器异常", at=int(time.time()))
         finally:
             if watchdog:
@@ -131,3 +143,4 @@ class Inventory:
             with self.lock:
                 self.busy = False
                 self.jobs.clear()
+                self.dropped.clear()

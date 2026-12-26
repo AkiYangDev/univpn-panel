@@ -1,0 +1,168 @@
+const { chromium } = require('playwright');
+const assert = require('node:assert/strict');
+const path = require('node:path');
+(async () => {
+  const b = await chromium.launch({ channel: process.env.PW_CHANNEL || 'msedge', headless: true });
+  try {
+    const pg = await b.newPage({ viewport: { width: 1200, height: 754 } });
+    const clock = Math.round(Date.now() / 1000),
+      stamp = clock - 12;
+    const nodes = ['研究区', '验证区', '实验室'].map((name, id) => ({
+      id,
+      name,
+      kind: ['official', 'uvpn', 'unispoke'][id],
+      gate: '192.0.2.' + (10 + id) + ':443',
+      port: id === 0 ? null : 12000 + id,
+      link: true,
+      phase: '全部可达',
+      fail: 0,
+      at: stamp,
+      active: 0,
+      busy: false,
+      auto: id !== 1,
+      msg: '',
+      otp: false,
+      hold: false,
+      expiry: 0,
+      stats: {
+        samples: 6180,
+        down: [2, 9, 0][id],
+        incidents: 1,
+        restored: 1,
+        auto: 0,
+        manual: 1,
+        otp: 0,
+      },
+      hosts: Array.from({ length: [6, 5, 3][id] }, (_, j) => ({
+        ip: '198.51.100.' + (id * 20 + j + 1),
+        alias: ['research', 'verify', 'lab'][id] + '-' + (j + 1),
+        ms: [15, 20, 39, 24, 30, 24][j] + id * 17,
+      })),
+    }));
+    nodes[1].hosts[2].ms = -1;
+    nodes[1].phase = '部分可达';
+    let requests = [],
+      errors = [],
+      offline = false;
+    pg.setDefaultTimeout(4000);
+    pg.on('pageerror', (e) => errors.push(e.message));
+    await pg.route('**/*', (r) => {
+      const u = new URL(r.request().url());
+      if (['/', '/ui.js', '/style.css'].includes(u.pathname))
+        return r.fulfill({
+          path: path.join(process.cwd(), u.pathname === '/' ? 'index.html' : u.pathname.slice(1)),
+        });
+      if (u.pathname === '/state' && offline) return r.fulfill({ status: 403, json: {} });
+      if (u.pathname === '/state')
+        return r.fulfill({
+          json: {
+            clock,
+            nodes,
+            scanning: false,
+            events: [{ at: stamp, msg: '全部可达', title: '实验室' }],
+          },
+        });
+      if (u.pathname === '/idle')
+        return r.fulfill({
+          json: {
+            rows: nodes
+              .filter((n) => n.inventory !== false)
+              .flatMap((n) =>
+                n.hosts.map((h, j) =>
+                  h.ms < 0
+                    ? { ...h, id: n.id, error: 'SSH 未就绪' }
+                    : {
+                        ...h,
+                        id: n.id,
+                        at: stamp,
+                        cards: ['FFFFFFFF', 'BBBBBBBB', 'BBBFFFFF', 'FFFFFFBB', 'BBBBBBBB', 'FFFFFFFF'][
+                          (j + n.id) % 6
+                        ],
+                      },
+                ),
+              ),
+            busy: false,
+          },
+        });
+      if (u.pathname === '/otp') {
+        requests.push(r.request().postDataJSON());
+        return r.fulfill({ json: { ok: true } });
+      }
+      if (u.pathname === '/favicon.ico') return r.abort();
+      errors.push(u.pathname);
+      return r.abort();
+    });
+    await pg.goto('http://127.0.0.1:18786/#demo');
+    await pg.waitForSelector('.host', { timeout: 3000 });
+    assert.equal(await pg.locator('.host').count(), 14);
+    assert.equal(await pg.locator('.open').count(), 1);
+    assert.equal(await pg.title(), '服务器 VPN');
+    if (process.argv.includes('--screenshots'))
+      await pg.screenshot({ path: 'docs/overview.png', fullPage: true });
+    for (const width of [768, 860, 950, 1024, 1200, 1440]) {
+      await pg.setViewportSize({ width, height: 754 });
+      assert.ok(
+        await pg.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
+        'overflow at ' + width,
+      );
+    }
+    await pg.setViewportSize({ width: 1200, height: 754 });
+    await pg.selectOption('#environment', '1');
+    assert.equal(await pg.locator('.row').count(), 5);
+    await pg.click('#problems');
+    assert.equal(await pg.locator('.row').count(), 1);
+    assert.equal(await pg.locator('.row .host').textContent(), '198.51.100.23');
+    await pg.selectOption('#environment', '0');
+    await pg.click('[data-clear]');
+    assert.equal(await pg.locator('.row').count(), 14);
+    await pg.click('#r0 summary');
+    await pg.evaluate(() => refresh());
+    assert.ok(await pg.locator('#r0').evaluate((x) => x.open));
+    await pg.click('#capacity');
+    await pg.waitForSelector('.machine');
+    assert.equal(await pg.locator('.machine').count(), 14);
+    if (process.argv.includes('--screenshots'))
+      await pg.screenshot({ path: 'docs/inventory.png', fullPage: true });
+    await pg.click('#only');
+    assert.equal(await pg.locator('.machine').count(), 3);
+    await pg.click('#timeline');
+    await pg.selectOption('#eventFilter', { label: '实验室' });
+    await pg.click('#network');
+    await pg.fill('#find', 'research');
+    assert.equal(await pg.locator('.row').count(), 6);
+    await pg.fill('#find', '');
+    await pg.click('#sort');
+    await pg.evaluate(() => {
+      const next = structuredClone(latest);
+      Object.assign(next.nodes[1], { otp: true, busy: true, expiry: next.clock + 95 });
+      latest = next;
+      render(next);
+    });
+    assert.ok((await pg.locator('#otp-title').textContent()).startsWith('验证区'));
+    await pg.fill('#code', '10');
+    await pg.click('#send');
+    assert.ok(await pg.locator('#codeError').isVisible());
+    assert.equal(requests.length, 0);
+    await pg.fill('#code', '1234');
+    await pg.click('#send');
+    assert.equal(requests[0].id, 1);
+    nodes.forEach((n) => {
+      n.inventory = false;
+    });
+    await pg.evaluate(() => refresh());
+    await pg.click('#capacity');
+    await pg.waitForSelector('#setupIdle');
+    assert.ok(await pg.locator('#scan').isDisabled());
+    offline = true;
+    await pg.evaluate(() => refresh());
+    await pg.waitForSelector('#warn');
+    assert.ok(await pg.locator('#inventory').evaluate((x) => x.inert));
+    assert.deepEqual(errors, []);
+    console.log('Layout, filters, sorting, OTP, disabled inventory and offline states passed');
+  } finally {
+    await b.close();
+  }
+})().catch((e) => {
+  console.error(e);
+  process.exitCode = 1;
+});

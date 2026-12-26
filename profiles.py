@@ -97,7 +97,10 @@ def endpoint(value):
     host, sep, port = value.strip().partition(":")
     if not sep or not port.isdecimal() or not 1 <= int(port) <= 65535:
         raise ValueError("请输入 IPv4:端口")
-    return ipv4(host), int(port)
+    try:
+        return ipv4(host), int(port)
+    except ValueError:
+        raise ValueError("请检查网关 IPv4 地址和端口。") from None
 
 
 def read_ini(path):

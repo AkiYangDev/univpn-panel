@@ -112,6 +112,30 @@ class Profiles(unittest.TestCase):
             "secret", configure.parse_hosts("192.0.2.21 renamed tester", [h])[0]
         )
 
+    def test_editor_line_errors(self):
+        for bad in ["not-an-address", "192.0.2.21", "192.0.2.22 a b c"]:
+            with self.subTest(row=bad), self.assertRaisesRegex(ValueError, "第 3 行"):
+                configure.parse_hosts("192.0.2.21\n\n" + bad, [])
+
+    def test_route_choices(self):
+        hosts = configure.parse_hosts("192.0.2.21\n192.0.2.22", [])
+        for routes, expected in [
+            ([4, 4], "test"),
+            ([0, 0], None),
+            ([4, 7], None),
+            ([4, 0], None),
+        ]:
+            with (
+                self.subTest(routes=routes),
+                patch.object(cfg, "best", side_effect=routes),
+                patch.object(cfg, "interface", side_effect=[4, 7]),
+            ):
+                rows, label = configure.route_report(
+                    hosts, {"test": "one", "other": "two"}
+                )
+                self.assertEqual(len(rows), 2)
+                self.assertEqual(label, expected)
+
     def test_editor_official(self):
         g = fixture()
         with tempfile.TemporaryDirectory() as tmp:
@@ -198,6 +222,60 @@ class Health(unittest.TestCase):
             panel.observe(1, "已断开", False, [None], 0, True)
             run.assert_called_once_with(1, True)
 
+    def test_unrelated_gateway_socket(self):
+        pool = Mock()
+        pool.map.return_value = []
+        for i in (0, 1):
+            with (
+                patch.object(panel, "bound", return_value=[42]),
+                patch.object(panel, "owned", return_value=False),
+            ):
+                phase, online, values, _ = panel.check(i, [], pool)
+                self.assertFalse(online)
+                self.assertEqual((phase, values), ("已断开", [None]))
+
+    def test_proxy_ssh_without_persistent_gateway_socket(self):
+        pool = Mock()
+        pool.map.return_value = [14]
+        with (
+            patch.object(panel, "owner", return_value=12),
+            patch.object(panel, "owned", return_value=True),
+        ):
+            phase, online, values, _ = panel.check(1, [], pool)
+            self.assertEqual((phase, online, values), ("全部可达", True, [14]))
+
+    def test_scan_coalesces_requests(self):
+        with (
+            patch.object(panel, "scanning", True),
+            patch.object(panel, "requests", set()),
+            patch.object(panel, "wake") as wake,
+        ):
+            for invalid in [None, True, -1, 4, "1"]:
+                self.assertFalse(panel.api("scan", {"id": invalid})["ok"])
+            wake.set.assert_not_called()
+            for i in (1, 1, 3):
+                self.assertTrue(panel.api("scan", {"id": i})["ok"])
+            self.assertEqual(panel.requests, {1, 3})
+            panel.api("scan", {})
+            self.assertEqual(panel.requests, set(panel.IDS))
+
+    def test_reconnect_explains_delay(self):
+        panel.state[2].update(phase="已断开")
+        panel.settings["last"][2] = 1000
+        with patch.object(panel, "now", return_value=1011):
+            result = panel.api("connect", dict(id=2))
+            self.assertFalse(result["ok"])
+            self.assertIn("49 秒", result["message"])
+
+    def test_drop_old_inventory_on_failure(self):
+        inv = Inventory()
+        with patch.object(panel, "inventory", inv):
+            inv.cache[(1, 0)] = {"cards": "FFFFFFFF", "at": int(panel.now())}
+            inv.jobs.add((1, 0))
+            panel.observe(1, "已断开", False, [None], 0, True)
+            self.assertFalse(inv.cache)
+            self.assertIn((1, 0), inv.dropped)
+
     def test_guard(self):
         for i in panel.IDS:
             n = panel.state[i]
@@ -255,6 +333,21 @@ class Health(unittest.TestCase):
         ):
             self.assertRaises(RuntimeError, panel.clear_stale, 2)
             p.assert_not_called()
+
+    @patch("idle.threading.Thread")
+    def test_no_worker_when_disabled_or_missing_user(self, thread):
+        nodes = [
+            dict(panel.node(i), link=True, at=panel.now(), inventory=i == 1)
+            for i in range(2)
+        ]
+        for n in nodes:
+            n["hosts"][0]["ms"] = 10
+        inv = Inventory(configured={(0, 0)})
+        rows = inv.view(nodes, "view")["rows"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["error"], "缺 SSH 用户名")
+        self.assertEqual(rows[0]["id"], 1)
+        thread.assert_not_called()
 
     def test_idle_disabled(self):
         with (

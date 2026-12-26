@@ -7,6 +7,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import subprocess
 from tkinter import (
     Tk,
+    Toplevel,
     StringVar,
     Text,
     BooleanVar,
@@ -24,13 +25,20 @@ BOARDS = {"仅检查连接": "off", "双芯片 / 8 卡": "dual", "单芯片 / 8 
 
 def parse_hosts(text, previous):
     result = []
-    for line in text.splitlines():
+    seen = {}
+    for row, line in enumerate(text.splitlines(), 1):
         fields = line.split()
         if not fields:
             continue
         if len(fields) > 3:
-            raise ValueError("每行最多三项：IP、别名、SSH 用户名")
-        ip = cfg.ipv4(fields[0])
+            raise ValueError(f"服务器第 {row} 行多了一项，只填 IP、别名和 SSH 用户名。")
+        try:
+            ip = cfg.ipv4(fields[0])
+        except ValueError:
+            raise ValueError(f"服务器第 {row} 行需要一个有效的 IPv4 地址。") from None
+        if ip in seen:
+            raise ValueError(f"服务器第 {row} 行与第 {seen[ip]} 行的 IP 重复。")
+        seen[ip] = row
         alias = fields[1] if len(fields) > 1 else ip
         username = fields[2] if len(fields) > 2 else ""
         host = dict(ip=ip, alias=alias, user=username)
@@ -39,6 +47,15 @@ def parse_hosts(text, previous):
                 host["secret"] = old["secret"]
         result.append(host)
     return result
+
+
+def route_report(hosts, adapters):
+    # Ask Windows about routing only. Never open a connection or choose a NIC silently.
+    names = {cfg.interface(guid): label for label, guid in adapters.items()}
+    names.pop(0, None)
+    rows = [(host["ip"], names.get(cfg.best(host["ip"]))) for host in hosts]
+    routes = {label for _, label in rows}
+    return rows, next(iter(routes)) if len(routes) == 1 else None
 
 
 def locate(kind):
@@ -60,7 +77,7 @@ class Editor:
             }
         except Exception:
             self.adapters = {}
-        win.title("UniVPN Panel   /   本机配置")
+        win.title("服务器 VPN · 本机配置")
         win.iconbitmap(str(cfg.ROOT / "vpn.ico"))
         win.columnconfigure(0, weight=1)
         win.rowconfigure(0, weight=1)
@@ -80,6 +97,10 @@ class Editor:
         self.field("password", "VPN 密码", secret=True)
         self.field("exe", "客户端程序", browse=True)
         self.field("adapter", "VPN 网卡", list(self.adapters))
+        self.widgets["adapter"][1].grid_configure(columnspan=1)
+        check = ttk.Button(body, text="检查网卡", command=self.check_routes)
+        check.grid(row=self.row - 1, column=2, padx=(5, 0))
+        self.widgets["adapter"].append(check)
         self.field("port", "本机 SOCKS5 端口")
         self.field("pin", "证书 SHA-256")
         self.field("server_name", "TLS 服务名（可选）")
@@ -220,11 +241,62 @@ class Editor:
             self.fields["password"].set("")
         self.hint.configure(
             text={
-                "official": "先在官方客户端保存连接。选择连接可自动填网关，也可只填网关来匹配。密码和验证只在 UniVPN 输入。请选择实际承载内网的虚拟网卡。",
+                "official": "选择已保存的连接，或填写网关来匹配。密码和验证码在 UniVPN 里输入。填好服务器 IP 后，可点「检查网卡」核对路由。",
                 "uvpn": "先核对网关证书指纹（64 位十六进制）。新环境需填写密码，更新同一账号时留空保留原密码。",
                 "unispoke": "用网关证书中的 DNS 名作 TLS 服务名；私有 CA 请选择可信 PEM。更新同一账号时留空保留密码。",
             }[kind]
         )
+
+    def check_routes(self):
+        try:
+            hosts = parse_hosts(self.hosts.get("1.0", "end"), [])
+            if not hosts:
+                raise ValueError("请在下方填入至少一台服务器的 IP，再点检查网卡。")
+            rows, candidate = route_report(hosts, self.adapters)
+        except ValueError as exc:
+            messagebox.showwarning("检查网卡", str(exc), parent=self.win)
+            self.hosts.focus_set()
+            return
+        dialog = Toplevel(self.win)
+        dialog.title("检查网卡")
+        dialog.transient(self.win)
+        dialog.columnconfigure(0, weight=1)
+        dialog.rowconfigure(1, weight=1)
+        text = (
+            "所有目标都走同一张网卡。请确认它是 VPN 虚拟网卡，再点「使用这张网卡」。"
+            if candidate
+            else "未找到统一的出站网卡。请检查 VPN 和路由，当前选择保持不变。"
+        )
+        ttk.Label(dialog, text=text, wraplength=630).grid(
+            row=0, column=0, padx=18, pady=16, sticky="w"
+        )
+        table = ttk.Treeview(
+            dialog, columns=("ip", "nic"), show="headings", height=min(10, len(rows))
+        )
+        table.heading("ip", text="服务器 IP", anchor="w")
+        table.heading("nic", text="Windows 当前使用的网卡", anchor="w")
+        table.column("ip", width=154, stretch=False)
+        table.column("nic", width=465)
+        for ip, label in rows:
+            table.insert(
+                "", "end", values=(ip, label or "未找到，请连接 VPN 后重新打开配置")
+            )
+        scroll = ttk.Scrollbar(dialog, orient="vertical", command=table.yview)
+        table.configure(yscrollcommand=scroll.set)
+        table.grid(row=1, column=0, sticky="nsew", padx=(18, 0))
+        scroll.grid(row=1, column=1, sticky="ns", padx=(0, 18))
+        bar = ttk.Frame(dialog)
+        bar.grid(row=2, column=0, pady=14, sticky="e")
+
+        def use():
+            self.fields["adapter"].set(candidate)
+            dialog.destroy()
+
+        if candidate:
+            ttk.Button(bar, text="使用这张网卡", command=use).pack(side="left", padx=8)
+        ttk.Button(bar, text="关闭", command=dialog.destroy).pack(side="left")
+        dialog.bind("<Escape>", lambda _: dialog.destroy())
+        dialog.grab_set()
 
     def choose(self, event=None):
         profile = self.fields["profile"].get()
@@ -242,6 +314,7 @@ class Editor:
         exe = Path(v["exe"].strip('"'))
         if not exe.is_file() or exe.name.lower() not in cfg.BINARIES[kind]:
             raise ValueError("请选择 " + " 或 ".join(cfg.BINARIES[kind]))
+        cfg.endpoint(v["gateway"])
         g = dict(
             name=v["name"],
             kind=kind,
@@ -291,9 +364,7 @@ class Editor:
             self.refresh(self.index)
             shortcuts(self.startup.get())
             if not silent:
-                messagebox.showinfo(
-                    "已保存", "本机配置已保存。通过桌面 UniVPN Panel 打开。"
-                )
+                messagebox.showinfo("已保存", "本机配置已保存。请从桌面快捷方式打开。")
             return True
         except Exception as e:
             messagebox.showerror(
@@ -375,10 +446,10 @@ class Editor:
         import win32com.client
 
         shell = win32com.client.Dispatch("WScript.Shell")
-        return (
-            Path(shell.SpecialFolders("Startup" if startup else "Desktop"))
-            / "UniVPN Panel.lnk"
-        )
+        folder = Path(shell.SpecialFolders("Startup" if startup else "Desktop"))
+        # Keep an existing shortcut on upgrades, including its startup preference.
+        legacy = folder / "UniVPN Panel.lnk"
+        return legacy if legacy.exists() else folder / "服务器 VPN.lnk"
 
 
 def shortcuts(startup):

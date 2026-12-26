@@ -1,290 +1,712 @@
-const $=id=>document.getElementById(id),icon=id=>'<svg><use href="#'+id+'"/></svg>';
-if(location.hash){sessionStorage.setItem('access',location.hash.slice(1));history.replaceState(null,'','/')}
-let stopped=false;
-let key=sessionStorage.getItem('access'),latest,expanded=false,hiddenOTP=0,toastTimer,reading=false;
-const esc=s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;').replaceAll("'",'&#39;');
-const clock=t=>new Date(t*1000).toLocaleTimeString('zh-CN',{hour12:false});
-async function api(name,body={}){
- const r=await fetch('/'+name,{method:'POST',headers:{'Content-Type':'application/json','X-Panel':key||''},body:JSON.stringify(body),signal:AbortSignal.timeout(name==='open'?21000:6000)});
- if(!r.ok)throw Error(r.status===403?'请从桌面的「UniVPN Panel」快捷方式重新打开。':'后台连接中断，请重新打开桌面快捷方式。');
- return r.json()
+const $ = (id) => document.getElementById(id),
+  icon = (id) => '<svg><use href="#' + id + '"/></svg>';
+if (location.hash) {
+  sessionStorage.setItem('access', location.hash.slice(1));
+  history.replaceState(null, '', '/');
 }
-function toast(text){clearTimeout(toastTimer);$('toast').textContent=text;$('toast').hidden=false;toastTimer=setTimeout(()=>$('toast').hidden=true,3400)}
-function color(h){return h.ms===null?'na':h.ms>0?'ok':'fail'}
-function historyTime(at,now){
- const d=new Date(at*1000);
- return (d.toDateString()===new Date(now*1000).toDateString()?'':(d.getMonth()+1)+'/'+d.getDate()+' ')+clock(at)
+let stopped = false;
+let key = sessionStorage.getItem('access'),
+  latest,
+  expanded = false,
+  hiddenOTP = 0,
+  toastTimer,
+  reading = false;
+const esc = (s) =>
+  String(s)
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;');
+const clock = (t) => new Date(t * 1000).toLocaleTimeString('zh-CN', { hour12: false });
+async function api(name, body = {}) {
+  let r;
+  try {
+    r = await fetch('/' + name, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Panel': key || '' },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(name === 'open' ? 21000 : 6000),
+    });
+  } catch {
+    throw Error('无法连接本机面板，请用桌面快捷方式或 start.cmd 重新打开。');
+  }
+  if (!r.ok)
+    throw Error(
+      r.status === 403
+        ? '本次访问已失效，请用桌面快捷方式重新打开。'
+        : '后台连接中断，请重新打开桌面快捷方式。',
+    );
+  return r.json();
 }
-function reliability(n){
- const s=n.stats;
- if(!s)return '';
- const ratio=s.samples?((s.samples-s.down)*100/s.samples).toFixed(2)+'%':'—';
- return '<details class="reliability" id="r'+n.id+'"><summary>近 7 天可达率 <b>'+ratio+'</b>'+icon('down')+'</summary>'+
- '<p>巡检 '+s.samples+' 轮，整组不可达 '+s.down+' 轮。至少一台 SSH 可达即计为可达。</p>'+
- '<p>中断 '+s.incidents+' 次，恢复 '+s.restored+' 次。自动尝试 '+s.auto+' 次，手动 '+s.manual+' 次。'+(n.kind==='uvpn'?'验证提示 '+s.otp+' 次。':'')+'</p></details>'
+function toast(text) {
+  clearTimeout(toastTimer);
+  $('toast').textContent = text;
+  $('toast').hidden = false;
+  toastTimer = setTimeout(() => ($('toast').hidden = true), 3400);
 }
-function gateway(n,now){
- const i=n.id,good=n.hosts.filter(h=>h.ms>0).length;
- const phase=n.otp?'等待验证':n.busy?'正在连接':n.phase==='全部可达'&&!n.link?'链路异常':n.phase;
- const tone=phase==='全部可达'?'ok':phase==='检查中'?'na':phase==='已断开'?'fail':'amber';
- const can=['已断开','链路异常','SSH 超时'].includes(n.phase)&&!n.active&&!(n.kind==='official'&&n.link);
- let note=n.msg;
- if(!note&&can)note=n.auto?(n.fail<3?'连续三轮不可达后尝试恢复':'等待下轮检测'):'自动维护已暂停';
- if(!good&&!n.busy&&!n.otp&&n.at){
-  if(n.kind==='official'&&n.link)note=note||'网关仍连接，等待内网恢复';
-  else if(n.active)note='仍有代理连接，保留当前会话';
-  else if(n.auto&&n.hold)note='自动登录已暂停。'+note;
-  else if(n.auto&&n.retry)note+='。'+(n.retry>now?'最早 '+clock(n.retry)+' 重试':'等待下轮巡检');
-  if(n.since&&note)note+='（首次异常 '+historyTime(n.since,now)+'）';
- }
- const act=(a,t,c='',label='')=>'<button class="'+c+'" data-action="'+a+'" data-id="'+i+'"'+(label?' title="'+label+'" aria-label="'+label+'"':'')+'>'+t+'</button>';
- const client=n.kind==='official'?act('open','UniVPN'+icon('outside'),'open','打开 UniVPN'):'SOCKS5 <span>'+n.port+'</span>';
- const action=n.otp?act('enter','输入验证码','primary'):n.busy?'':can?act('connect','恢复连接','primary'):'';
- return '<article><div class="bar identity"><h3>'+esc(n.name)+'</h3>'+
- '<span class="state '+tone+'">'+(phase==='全部可达'?'已连接':esc(phase))+'</span>'+
- act('check',icon('refresh'),'check','检测 '+n.name)+'</div><div class="gateway">'+
- act('gate',n.gate+icon('copy'),'gate','复制网关 '+n.gate)+
- '<div class="line"><div>'+client+(n.at&&!n.link?'（未连接）':'')+'</div>'+
- '<button class="switch" role="switch" aria-label="'+n.name+' 自动维护" aria-checked="'+n.auto+'" data-action="toggle" data-id="'+i+'">自动维护<span></span></button></div>'+
- (note||action?'<div class="note">'+esc(note||'')+action+'</div>':'')+reliability(n)+'</div></article>'
+function color(h) {
+  return h.ms === null ? 'na' : h.ms > 0 ? 'ok' : 'fail';
 }
-let order=0,view='network';
-function serverList(nodes){
- const q=$('find').value.trim().toLowerCase();
- const hosts=nodes.flatMap(n=>n.hosts.map(h=>({...h,env:n.name,id:n.id})));
- const limit=Math.max(50,Math.ceil(Math.max(...hosts.map(h=>h.ms||0))/50)*50);
- const rows=hosts.filter(h=>[h.ip,h.alias,h.env].some(v=>v.toLowerCase().includes(q)));
- if(order)rows.sort((a,b)=>(b.ms<=0)-(a.ms<=0)||order*(a.ms-b.ms));
- const html=rows.map((h,j)=>{
-  const start=!j||rows[j-1].id!==h.id,showEnv=start||order;
-  const elapsed=h.ms>0?h.ms+' <small>ms</small>':h.ms===null?'未检测':'超时';
-  const graph=h.ms>0?'<svg aria-hidden="true" viewBox="0 0 100 4" preserveAspectRatio="none"><rect width="100" height="4" rx="2"/><rect width="'+(100*h.ms/limit).toFixed(2)+'" height="4" rx="2"/></svg>':'';
-  return '<div class="cols row '+color(h)+(start&&j&&!order?' group':'')+'">'+
-   '<span class="env">'+(showEnv?esc(h.env):'')+'</span>'+
-   '<button class="host" data-ip="'+h.ip+'" aria-label="'+h.env+' 复制 IP '+h.ip+'" title="复制 IP">'+h.ip+icon('copy')+'</button>'+
-   '<button class="alias" data-alias="'+esc(h.alias)+'" title="复制 SSH 别名">'+esc(h.alias)+icon('copy')+'</button>'+
-   '<div class="latency" title="从建立连接到收到 SSH 标识，含代理耗时。当前满刻度 '+limit+' ms">'+graph+'<span>'+elapsed+'</span></div></div>'
- }).join('');
- const sig=JSON.stringify([rows,order,limit]);
- if($('servers').dataset.key!==sig){
-  const focused=document.activeElement;
-  const selector=focused.dataset.ip?'[data-ip="'+focused.dataset.ip+'"]':focused.dataset.alias?'[data-alias="'+CSS.escape(focused.dataset.alias)+'"]':null;
-  $('servers').innerHTML=html||'<p class="empty">没有匹配的服务器</p>';
-  $('servers').dataset.key=sig;
-  if(selector)$('servers').querySelector(selector)?.focus({preventScroll:true})
- }
+function historyTime(at, now) {
+  const d = new Date(at * 1000);
+  return (
+    (d.toDateString() === new Date(now * 1000).toDateString()
+      ? ''
+      : d.getMonth() + 1 + '/' + d.getDate() + ' ') + clock(at)
+  );
 }
-function renderEvents(d){
- const selection=$('eventFilter').value;
- const options=[...new Set([...d.nodes.map(n=>n.name),...d.events.map(e=>e.title)])];
- const select=$('eventFilter');
- if(select.dataset.keys!==JSON.stringify(options)){
-  select.replaceChildren(new Option('全部环境',''),...options.map(t=>new Option(t,t)));
-  if(options.includes(selection))select.value=selection;
-  select.dataset.keys=JSON.stringify(options);
- }
- const list=d.events.filter(e=>!$('eventFilter').value||e.title===$('eventFilter').value);
- $('events').innerHTML=list.slice(0,expanded?100:12).map(e=>'<div class="event"><time>'+historyTime(e.at,d.clock)+'</time><b>'+esc(e.title)+'</b><span>'+esc(e.msg)+'</span></div>').join('')||'<p class="empty">暂无记录</p>';
- $('expand').hidden=list.length<=12;
- $('expand').textContent=expanded?'收起记录':'展开记录'
+function reliability(n) {
+  const s = n.stats;
+  if (!s) return '';
+  const ratio = s.samples ? (((s.samples - s.down) * 100) / s.samples).toFixed(2) + '%' : '—';
+  return (
+    '<details class="reliability" id="r' +
+    n.id +
+    '"><summary>近 7 天可达率 <b>' +
+    ratio +
+    '</b>' +
+    icon('down') +
+    '</summary>' +
+    '<p>巡检 ' +
+    s.samples +
+    ' 轮，整组不可达 ' +
+    s.down +
+    ' 轮。至少一台 SSH 可达即计为可达。</p>' +
+    '<p>中断 ' +
+    s.incidents +
+    ' 次，恢复 ' +
+    s.restored +
+    ' 次。自动尝试 ' +
+    s.auto +
+    ' 次，手动 ' +
+    s.manual +
+    ' 次。' +
+    (n.kind === 'uvpn' ? '验证提示 ' + s.otp + ' 次。' : '') +
+    '</p></details>'
+  );
 }
-function render(d){
- const nodes=d.nodes,hosts=nodes.flatMap(n=>n.hosts),good=hosts.filter(h=>h.ms>0).length,otp=nodes.find(n=>n.otp);
- const held=nodes.filter(n=>n.hold&&n.auto&&!n.busy&&!n.hosts.some(h=>h.ms>0));
- const stamp=Math.min(...nodes.map(n=>n.at)),stale=stamp&&d.clock-stamp>120;
- $('live').dataset.mode=stale?'warn':d.scanning?'busy':'ok';
- $('live').textContent=stale?'巡检超时':d.scanning?'检测中':'上次巡检';
- $('summary').textContent=otp?otp.name+' 等待验证':stale?'数据已过期':!stamp?'检查中':held.length?held.map(n=>n.name).join('、')+' 等待确认':good+' / '+hosts.length+' 可达';
- $('summary').classList.toggle('issue',!!stamp&&(stale||good<hosts.length));
- $('stats').textContent=nodes.filter(n=>n.link&&!n.otp&&!n.busy).length+' / '+nodes.length+' 已连接';
- $('stamp').textContent=stamp?clock(stamp):'';
- if(!idleView)$('scan').disabled=d.scanning;
- $('scan').classList.toggle('working',idleView?!!snapshot?.busy:d.scanning);
- const html=nodes.map(n=>gateway(n,d.clock)).join('');
- if(html!==$('grid').dataset.html){
-  const opened=nodes.map(n=>$('r'+n.id)?.open);
-  const focused=document.activeElement.closest('#grid button,#grid summary');
-  const selector=focused?.dataset.action?'[data-action="'+focused.dataset.action+'"][data-id="'+focused.dataset.id+'"]':focused?'#'+focused.parentElement.id+' summary':null;
-  $('grid').innerHTML=html;$('grid').dataset.html=html;
-  nodes.forEach((n,i)=>{
-   if($('r'+i))$('r'+i).open=!!opened[i];
-  });
-  if(selector)$('grid').querySelector(selector)?.focus({preventScroll:true});
- }
- serverList(nodes);
- renderEvents(d);
- const modal=$('otp');
- const current=nodes.find(n=>n.otp&&String(n.id)===modal.dataset.target&&String(n.expiry)===modal.dataset.expiry);
- if(modal.open&&!current)modal.close();
- if(!modal.open&&otp&&hiddenOTP!==otp.id+'-'+otp.expiry)promptCode(otp);
- if(current)$('ttl').textContent='剩余 '+Math.max(0,current.expiry-d.clock)+' 秒'
+function gateway(n, now) {
+  const i = n.id,
+    good = n.hosts.filter((h) => h.ms > 0).length;
+  const phase = n.otp
+    ? '等待验证'
+    : n.busy
+      ? '正在连接'
+      : n.phase === '全部可达' && !n.link
+        ? '链路异常'
+        : n.phase;
+  const tone =
+    phase === '全部可达' ? 'ok' : phase === '检查中' ? 'na' : phase === '已断开' ? 'fail' : 'amber';
+  const can =
+    ['已断开', '链路异常', 'SSH 超时'].includes(n.phase) &&
+    !n.active &&
+    !(n.kind === 'official' && n.link);
+  let note = n.msg;
+  if (!note && can)
+    note = n.auto ? (n.fail < 3 ? '连续三轮不可达后尝试恢复' : '等待下轮检测') : '自动维护已暂停';
+  if (!good && !n.busy && !n.otp && n.at) {
+    if (n.kind === 'official' && n.link) note = note || '网关仍连接，等待内网恢复';
+    else if (n.active) note = '仍有代理连接，保留当前会话';
+    else if (n.auto && n.hold) note = '自动登录已暂停。' + note;
+    else if (n.auto && n.retry)
+      note += '。' + (n.retry > now ? '最早 ' + clock(n.retry) + ' 重试' : '等待下轮巡检');
+    if (n.since && note) note += '（首次异常 ' + historyTime(n.since, now) + '）';
+  }
+  const act = (a, t, c = '', label = '') =>
+    '<button class="' +
+    c +
+    '" data-action="' +
+    a +
+    '" data-id="' +
+    i +
+    '"' +
+    (label ? ' title="' + label + '" aria-label="' + label + '"' : '') +
+    '>' +
+    t +
+    '</button>';
+  const client =
+    n.kind === 'official'
+      ? act('open', 'UniVPN' + icon('outside'), 'open', '打开 UniVPN')
+      : 'SOCKS5 <span>' + n.port + '</span>';
+  const action = n.otp
+    ? act('enter', '输入验证码', 'primary')
+    : n.busy
+      ? ''
+      : can
+        ? act('connect', '恢复连接', 'primary')
+        : '';
+  return (
+    '<article><div class="bar identity"><h3>' +
+    esc(n.name) +
+    '</h3>' +
+    '<span class="state ' +
+    tone +
+    '">' +
+    (phase === '全部可达' ? '已连接' : esc(phase)) +
+    '</span>' +
+    act('check', icon('refresh'), 'check', '检测 ' + n.name) +
+    '</div><div class="gateway">' +
+    act('gate', n.gate + icon('copy'), 'gate', '复制网关 ' + n.gate) +
+    '<div class="line"><div>' +
+    client +
+    (n.at && !n.link ? '（未连接）' : '') +
+    '</div>' +
+    '<button class="switch" role="switch" aria-label="' +
+    n.name +
+    ' 自动维护" aria-checked="' +
+    n.auto +
+    '" data-action="toggle" data-id="' +
+    i +
+    '">自动维护<span></span></button></div>' +
+    (note || action ? '<div class="note">' + esc(note || '') + action + '</div>' : '') +
+    reliability(n) +
+    '</div></article>'
+  );
 }
-function promptCode(n){
- changeView('network');
- $('otp').dataset.target=n.id;
- $('otp').dataset.expiry=n.expiry;
- $('code').value='';
- $('otp-title').textContent=n.name+' 二次验证';
- $('ttl').textContent='请在本次验证窗口内提交';
- $('otp').showModal();
+let order = 0,
+  view = 'network',
+  problems = false;
+function serverList(nodes) {
+  const q = $('find').value.trim().toLowerCase();
+  const env = $('environment');
+  const names = JSON.stringify(nodes.map((n) => n.name));
+  if (env.dataset.keys !== names) {
+    const saved = env.value;
+    env.replaceChildren(
+      new Option('全部环境', ''),
+      ...nodes.map((n) => new Option(n.name, String(n.id))),
+    );
+    env.value = saved;
+    env.dataset.keys = names;
+  }
+  const group = env.value;
+  const hosts = nodes.flatMap((n) => n.hosts.map((h) => ({ ...h, env: n.name, id: n.id })));
+  const limit = Math.max(50, Math.ceil(Math.max(...hosts.map((h) => h.ms || 0)) / 50) * 50);
+  const rows = hosts.filter(
+    (h) =>
+      (group === '' || String(h.id) === group) &&
+      (!problems || !(h.ms > 0)) &&
+      [h.ip, h.alias, h.env].some((v) => v.toLowerCase().includes(q)),
+  );
+  const good = rows.filter((h) => h.ms > 0).length;
+  $('summary').textContent = problems ? rows.length + ' 台异常' : good + ' / ' + rows.length + ' 可达';
+  $('summary').classList.toggle('issue', good < rows.length);
+  env.title = group === '' ? '按环境筛选' : nodes[Number(group)].name;
+  if (order) rows.sort((a, b) => (b.ms <= 0) - (a.ms <= 0) || order * (a.ms - b.ms));
+  const html = rows
+    .map((h, j) => {
+      const start = !j || rows[j - 1].id !== h.id,
+        showEnv = start || order;
+      const elapsed = h.ms > 0 ? h.ms + ' <small>ms</small>' : h.ms === null ? '未检测' : '超时';
+      const graph =
+        h.ms > 0
+          ? '<svg aria-hidden="true" viewBox="0 0 100 4" preserveAspectRatio="none"><rect width="100" height="4" rx="2"/><rect width="' +
+            ((100 * h.ms) / limit).toFixed(2) +
+            '" height="4" rx="2"/></svg>'
+          : '';
+      return (
+        '<div class="cols row ' +
+        color(h) +
+        (start && j && !order ? ' group' : '') +
+        '">' +
+        '<span class="env" title="' +
+        esc(h.env) +
+        '">' +
+        (showEnv ? esc(h.env) : '') +
+        '</span>' +
+        '<button class="host" data-ip="' +
+        h.ip +
+        '" aria-label="' +
+        h.env +
+        ' 复制 IP ' +
+        h.ip +
+        '" title="复制 IP">' +
+        h.ip +
+        icon('copy') +
+        '</button>' +
+        (h.alias === h.ip
+          ? '<span class="unset">—</span>'
+          : '<button class="alias" data-alias="' +
+            esc(h.alias) +
+            '" title="复制 ' +
+            esc(h.alias) +
+            '"><span>' +
+            esc(h.alias) +
+            '</span>' +
+            icon('copy') +
+            '</button>') +
+        '<div class="latency" title="从建立连接到收到 SSH 标识，含代理耗时。当前满刻度 ' +
+        limit +
+        ' ms">' +
+        graph +
+        '<span>' +
+        elapsed +
+        '</span></div></div>'
+      );
+    })
+    .join('');
+  const sig = JSON.stringify([rows, order, limit, problems, q]);
+  if ($('servers').dataset.key !== sig) {
+    const focused = document.activeElement;
+    const selector = focused.dataset.ip
+      ? '[data-ip="' + focused.dataset.ip + '"]'
+      : focused.dataset.alias
+        ? '[data-alias="' + CSS.escape(focused.dataset.alias) + '"]'
+        : null;
+    $('servers').innerHTML =
+      html ||
+      '<p class="empty">' +
+        (problems && !q ? '当前范围内没有异常' : '没有匹配的服务器') +
+        '<button data-clear>清除筛选</button></p>';
+    $('servers').dataset.key = sig;
+    if (selector) $('servers').querySelector(selector)?.focus({ preventScroll: true });
+  }
 }
-$('find').oninput=()=>{if(latest)serverList(latest.nodes)};
-document.addEventListener('keydown',e=>{
- if(view==='network'&&e.key==='/'&&!$('otp').open&&!e.ctrlKey&&!e.metaKey&&e.target.tagName!=='INPUT'){
-  e.preventDefault();$('find').focus()
- }
+function renderEvents(d) {
+  const selection = $('eventFilter').value;
+  const options = [...new Set([...d.nodes.map((n) => n.name), ...d.events.map((e) => e.title)])];
+  const select = $('eventFilter');
+  if (select.dataset.keys !== JSON.stringify(options)) {
+    select.replaceChildren(new Option('全部环境', ''), ...options.map((t) => new Option(t, t)));
+    if (options.includes(selection)) select.value = selection;
+    select.dataset.keys = JSON.stringify(options);
+  }
+  const list = d.events.filter((e) => !$('eventFilter').value || e.title === $('eventFilter').value);
+  $('events').innerHTML =
+    list
+      .slice(0, expanded ? 100 : 12)
+      .map(
+        (e) =>
+          '<div class="event"><time>' +
+          historyTime(e.at, d.clock) +
+          '</time><b>' +
+          esc(e.title) +
+          '</b><span>' +
+          esc(e.msg) +
+          '</span></div>',
+      )
+      .join('') || '<p class="empty">暂无记录</p>';
+  $('expand').hidden = list.length <= 12;
+  $('expand').textContent = expanded ? '收起记录' : '展开记录';
+}
+function render(d) {
+  const nodes = d.nodes,
+    otp = nodes.find((n) => n.otp);
+  const stamp = Math.min(...nodes.map((n) => n.at)),
+    stale = stamp && d.clock - stamp > 120;
+  $('live').dataset.mode = stale ? 'warn' : d.scanning ? 'busy' : 'ok';
+  $('live').textContent = stale ? '巡检超时' : d.scanning ? '检测中' : '上次巡检';
+  $('stats').textContent =
+    nodes.filter((n) => n.link && !n.otp && !n.busy).length + ' / ' + nodes.length + ' 已连接';
+  $('stamp').textContent = stamp ? clock(stamp) : '';
+  if (!idleView) $('scan').disabled = d.scanning;
+  $('scan').classList.toggle('working', idleView ? !!snapshot?.busy : d.scanning);
+  const html = nodes.map((n) => gateway(n, d.clock)).join('');
+  if (html !== $('grid').dataset.html) {
+    const opened = nodes.map((n) => $('r' + n.id)?.open);
+    const focused = document.activeElement.closest('#grid button,#grid summary');
+    const selector = focused?.dataset.action
+      ? '[data-action="' + focused.dataset.action + '"][data-id="' + focused.dataset.id + '"]'
+      : focused
+        ? '#' + focused.parentElement.id + ' summary'
+        : null;
+    $('grid').innerHTML = html;
+    $('grid').dataset.html = html;
+    nodes.forEach((n, i) => {
+      if ($('r' + n.id)) $('r' + n.id).open = !!opened[i];
+    });
+    if (selector) $('grid').querySelector(selector)?.focus({ preventScroll: true });
+  }
+  serverList(nodes);
+  if (stale || !stamp) {
+    $('summary').textContent = stale ? '数据已过期' : '检测中';
+    $('summary').classList.toggle('issue', !!stale);
+  }
+  renderEvents(d);
+  const modal = $('otp');
+  const current = nodes.find(
+    (n) => n.otp && String(n.id) === modal.dataset.target && String(n.expiry) === modal.dataset.expiry,
+  );
+  if (modal.open && !current) modal.close();
+  if (!modal.open && otp && hiddenOTP !== otp.id + '-' + otp.expiry) promptCode(otp);
+  if (current) $('ttl').textContent = '剩余 ' + Math.max(0, current.expiry - d.clock) + ' 秒';
+}
+function promptCode(n) {
+  changeView('network');
+  $('otp').dataset.target = n.id;
+  $('otp').dataset.expiry = n.expiry;
+  $('code').value = '';
+  $('otp-title').textContent = n.name + ' 二次验证';
+  $('ttl').textContent = '请在本次验证窗口内提交';
+  $('codeError').hidden = true;
+  $('otp').showModal();
+  $('code').focus();
+}
+function applyFilters() {
+  if (latest) serverList(latest.nodes);
+}
+$('find').oninput = $('environment').onchange = applyFilters;
+function setProblems(value) {
+  problems = value;
+  $('problems').setAttribute('aria-pressed', String(value));
+  applyFilters();
+}
+$('problems').onclick = () => setProblems(!problems);
+document.addEventListener('keydown', (e) => {
+  if (
+    view === 'network' &&
+    e.key === '/' &&
+    !$('otp').open &&
+    !e.ctrlKey &&
+    !e.metaKey &&
+    e.target.tagName !== 'INPUT'
+  ) {
+    e.preventDefault();
+    $('find').focus();
+  }
 });
-$('sort').onclick=()=>{
- order=order===0?1:order===1?-1:0;
- $('sort').innerHTML='握手耗时'+icon(order?'arrow':'switcher');
- $('sort').dataset.order=order;
- $('sort').title=order===1?'当前升序，点按降序':order===-1?'当前降序，点按恢复分组':'按握手耗时排序';
- if(latest)serverList(latest.nodes)
+$('sort').onclick = () => {
+  order = order === 0 ? 1 : order === 1 ? -1 : 0;
+  $('sort').innerHTML = '握手耗时' + icon(order ? 'arrow' : 'switcher');
+  $('sort').dataset.order = order;
+  $('sort').title =
+    order === 1 ? '当前升序，点按降序' : order === -1 ? '当前降序，点按恢复分组' : '按握手耗时排序';
+  if (latest) serverList(latest.nodes);
 };
-async function copy(text){
- try{await navigator.clipboard.writeText(text);toast('已复制 '+text)}catch{toast(text)}
+async function copy(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast('已复制 ' + text);
+  } catch {
+    toast(text);
+  }
 }
-$('servers').onclick=e=>{
- const b=e.target.closest('button');if(b)copy(b.dataset.ip||b.dataset.alias)
+$('servers').onclick = (e) => {
+  const b = e.target.closest('button');
+  if (!b) return;
+  if (b.hasAttribute('data-clear')) {
+    $('find').value = '';
+    $('environment').value = '';
+    setProblems(false);
+    $('find').focus();
+    return;
+  }
+  copy(b.dataset.ip || b.dataset.alias);
 };
-$('eventFilter').onchange=()=>{expanded=false;if(latest)renderEvents(latest)};
-async function refresh(){
- if(reading)return;reading=true;
- try{latest=await api('state');render(latest);$('warn').hidden=true}
- catch(e){$('warn').textContent=e.message;$('warn').hidden=false;$('live').dataset.mode='warn';$('live').textContent='后台不可达';$('summary').textContent='无法更新状态'}
- finally{reading=false}
-}
-async function act(name,body){
- try{let result=await api(name,body);if(result.message)toast(result.message);else if(!result.ok)toast('请检查状态或稍后重试');else if(name==='scan')toast(body.id===undefined?'已请求检测全部环境':'已请求检测 '+latest.nodes[body.id].name);await refresh();setTimeout(refresh,850)}
- catch(e){toast(e.message)}
-}
-$('grid').onclick=async e=>{
- const b=e.target.closest('button');if(!b)return;
- const {action:a,id}=b.dataset;
- if(a==='gate')return copy(latest.nodes[id].gate);
- if(a==='enter'){promptCode(latest.nodes[id]);return}
- if(a==='check')return act('scan',{id:Number(id)});
- b.disabled=true;await act(a,{id:Number(id)});b.disabled=false
+$('eventFilter').onchange = () => {
+  expanded = false;
+  if (latest) renderEvents(latest);
 };
-$('scan').onclick=()=>idleView?loadIdle('refresh'):act('scan',{});
-$('expand').onclick=()=>{expanded=!expanded;if(latest)render(latest)};
-$('otp').onclose=()=>{hiddenOTP=$('otp').dataset.target+'-'+$('otp').dataset.expiry;$('code').value=''};
-$('later').onclick=()=>$('otp').close();
-$('send').onclick=async()=>{const code=$('code').value.trim();if(!/^\d{4,8}$/.test(code)){toast('请输入 4 至 8 位数字');return}
- $('code').value='';$('otp').close();await act('otp',{id:Number($('otp').dataset.target),expiry:Number($('otp').dataset.expiry),code})};
-$('code').onkeydown=e=>{if(e.key==='Enter')$('send').click()};
-
+async function refresh() {
+  if (reading) return;
+  reading = true;
+  try {
+    const data = await api('state');
+    if (stopped) return;
+    latest = data;
+    render(data);
+    $('warn').hidden = true;
+    for (const id of ['connections', 'inventory', 'history', 'scan']) $(id).inert = false;
+  } catch (e) {
+    if (stopped) return;
+    if ($('otp').open) $('otp').close();
+    for (const id of ['connections', 'inventory', 'history', 'scan']) $(id).inert = true;
+    $('stamp').textContent = '';
+    $('warn').textContent = e.message + ' 下方为上次结果。';
+    $('warn').hidden = false;
+    $('live').dataset.mode = 'warn';
+    $('live').textContent = '后台不可达';
+    $('summary').textContent = '无法更新状态';
+  } finally {
+    reading = false;
+  }
+}
+async function act(name, body) {
+  try {
+    let result = await api(name, body);
+    if (!result) throw Error('连接状态已变化，请刷新后重试');
+    if (result.message) toast(result.message);
+    else if (!result.ok) toast('请检查状态或稍后重试');
+    else if (name === 'scan')
+      toast(body.id === undefined ? '已请求检测全部环境' : '已请求检测 ' + latest.nodes[body.id].name);
+    await refresh();
+    setTimeout(refresh, 850);
+  } catch (e) {
+    toast(e.message);
+  }
+}
+$('grid').onclick = async (e) => {
+  const b = e.target.closest('button');
+  if (!b) return;
+  const { action: a, id } = b.dataset;
+  if (a === 'gate') return copy(latest.nodes[id].gate);
+  if (a === 'enter') {
+    promptCode(latest.nodes[id]);
+    return;
+  }
+  if (a === 'check') return act('scan', { id: Number(id) });
+  b.disabled = true;
+  await act(a, { id: Number(id) });
+  b.disabled = false;
+};
+$('scan').onclick = () => (idleView ? loadIdle('refresh') : act('scan', {}));
+$('expand').onclick = () => {
+  expanded = !expanded;
+  if (latest) render(latest);
+};
+$('otp').onclose = () => {
+  hiddenOTP = $('otp').dataset.target + '-' + $('otp').dataset.expiry;
+  $('code').value = '';
+};
+$('later').onclick = () => $('otp').close();
+$('send').onclick = async () => {
+  const code = $('code').value.trim();
+  if (!/^\d{4,8}$/.test(code)) {
+    $('codeError').hidden = false;
+    $('code').focus();
+    return;
+  }
+  $('code').value = '';
+  $('otp').close();
+  await act('otp', {
+    id: Number($('otp').dataset.target),
+    expiry: Number($('otp').dataset.expiry),
+    code,
+  });
+};
+$('code').onkeydown = (e) => {
+  if (e.key === 'Enter') $('send').click();
+};
 
 // The inventory has no background refresh timer. Only a visible request starts SSH.
-let idleView=false, idleBusy=false, snapshot=null, filterFree=false, timer, nextState, lastPaint="";
-const chipClass={'F':'F','B':'B','!':'alarm','?':'unknown'};
-const chipName={'F':'空闲','B':'占用','!':'告警','?':'未知'};
-function describe(r){
- const chips=Array.from(r.cards||'????????');
- const free=chips.filter(x=>x==='F').length;
- const all=free===8;
- const alert=chips.includes('!');
- const unknown=chips.includes('?');
- const label=r.pending?'采集中':r.error||(alert?'有告警':unknown?'未确认':all?'整机空闲':free?'部分空闲':'已占用');
- return {...r,chips,free,all:all&&!r.pending,label,alert,unknown}
+let idleView = false,
+  idleBusy = false,
+  snapshot = null,
+  filterFree = false,
+  timer,
+  nextState,
+  lastPaint = '';
+const chipClass = { F: 'F', B: 'B', '!': 'alarm', '?': 'unknown' };
+const chipName = { F: '空闲', B: '占用', '!': '告警', '?': '未知' };
+function describe(r) {
+  const chips = Array.from(r.cards || '????????');
+  const free = chips.filter((x) => x === 'F').length;
+  const all = free === 8;
+  const alert = chips.includes('!');
+  const unknown = chips.includes('?');
+  const label = r.pending
+    ? '采集中'
+    : r.error ||
+      (alert ? '有告警' : unknown ? '未确认' : all ? '整机空闲' : free ? '部分空闲' : '已占用');
+  return { ...r, chips, free, all: all && !r.pending, label, alert, unknown };
 }
-function deviceRow(r){
- const color=r.pending||r.error?'neutral':r.alert?'caution':r.all?'good':r.free?'some':'neutral';
- const meters=r.chips.map((chip,j)=>'<span class="'+chipClass[chip]+'" title="卡 '+j+' · '+chipName[chip]+'" aria-label="卡 '+j+' '+chipName[chip]+'">'+j+'</span>').join('');
- const info=r.pending?'正在查询…':r.at?clock(r.at):'';
- return '<div class="machine"><button class="address" data-ip="'+r.ip+'" title="复制 IP · '+r.alias+'">'+r.ip+icon('copy')+'</button>'+
- '<span class="tag '+color+'">'+esc(r.label)+'</span><div class="slots" aria-label="各卡占用">'+meters+'</div>'+
- '<span class="free">'+(!r.pending&&r.cards?r.free+' / 8':'—')+'</span><time>'+info+'</time></div>'
+function deviceRow(r) {
+  const color =
+    r.pending || r.error
+      ? 'neutral'
+      : r.alert
+        ? 'caution'
+        : r.all
+          ? 'good'
+          : r.free
+            ? 'some'
+            : 'neutral';
+  const meters = r.chips
+    .map(
+      (chip, j) =>
+        '<span class="' +
+        chipClass[chip] +
+        '" title="卡 ' +
+        j +
+        ' · ' +
+        chipName[chip] +
+        '" aria-label="卡 ' +
+        j +
+        ' ' +
+        chipName[chip] +
+        '">' +
+        j +
+        '</span>',
+    )
+    .join('');
+  const info = r.pending ? '正在查询…' : r.at ? clock(r.at) : '';
+  return (
+    '<div class="machine"><button class="address" data-ip="' +
+    r.ip +
+    '" title="复制 IP · ' +
+    r.alias +
+    '">' +
+    r.ip +
+    icon('copy') +
+    '</button>' +
+    '<span class="tag ' +
+    color +
+    '">' +
+    esc(r.label) +
+    '</span><div class="slots" aria-label="各卡占用">' +
+    meters +
+    '</div>' +
+    '<span class="free">' +
+    (!r.pending && r.cards ? r.free + ' / 8' : '—') +
+    '</span><time>' +
+    info +
+    '</time></div>'
+  );
 }
-function paintIdle(){
- if(!snapshot)return;
- const signature=JSON.stringify([snapshot.rows,filterFree,snapshot.busy]);
- if(signature===lastPaint)return;
- lastPaint=signature;
- const rows=snapshot.rows.map(describe);
- const ready=rows.filter(r=>r.all).length;
- const waiting=rows.filter(r=>r.pending).length;
- const unknown=rows.filter(r=>!r.pending&&r.unknown).length;
- const available=rows.reduce((k,r)=>k+(r.pending?0:r.free),0);
- $('freeCount').textContent=waiting===rows.length?'正在读取卡状态':ready+' 台整机空闲';
- $('freeStats').textContent='空闲物理卡 '+available+' 张';
- $('progress').textContent=waiting?'采集中 '+(rows.length-waiting)+' / '+rows.length:unknown?unknown+' 台未确认':'物理卡 ID';
- const html=latest.nodes.map(({name:title},i)=>{
-  let list=rows.filter(r=>r.id===i);
-  const free=list.filter(r=>r.all).length,total=list.length;
-  if(filterFree)list=list.filter(r=>r.all);
-  list.sort((a,b)=>Number(b.all)-Number(a.all)||b.free-a.free);
-  return '<article><div class="pooltop bar"><h3>'+esc(title)+'</h3><span>'+free+' / '+total+' 空闲</span>'+
-   '<button class="localRefresh" data-group="'+i+'" title="只刷新'+title+'" aria-label="只刷新'+title+'" '+(snapshot.busy?'disabled':'')+'>'+icon('refresh')+'</button></div>'+
-  (list.map(deviceRow).join('')||'<p class="empty">'+(waiting?'等待采集结果':'暂无整机空闲')+'</p>')+'</article>';
- }).join('');
- $('pools').innerHTML=html;
- $('scan').disabled=snapshot.busy;
- $('scan').classList.toggle('working',snapshot.busy);
+function paintIdle() {
+  if (!snapshot || !latest) return;
+  const signature = JSON.stringify([snapshot.rows, filterFree, snapshot.busy]);
+  if (signature === lastPaint) return;
+  lastPaint = signature;
+  const rows = snapshot.rows.map(describe);
+  const disabled = !latest.nodes.some((n) => n.inventory !== false);
+  $('setupIdle').hidden = !disabled;
+  for (const el of document.querySelectorAll('#inventory .key,#inventory footer,#only,#freeStats'))
+    el.hidden = disabled;
+  $('scan').disabled = disabled || snapshot.busy;
+  if (disabled) {
+    $('freeCount').textContent = '机器空闲';
+    $('pools').replaceChildren();
+    return;
+  }
+  const ready = rows.filter((r) => r.all).length;
+  const waiting = rows.filter((r) => r.pending).length;
+  const unknown = rows.filter((r) => !r.pending && r.unknown).length;
+  const available = rows.reduce((k, r) => k + (r.pending ? 0 : r.free), 0);
+  $('freeCount').textContent = waiting === rows.length ? '正在读取卡状态' : ready + ' 台整机空闲';
+  $('freeStats').textContent = '空闲物理卡 ' + available + ' 张';
+  $('progress').textContent = waiting
+    ? '采集中 ' + (rows.length - waiting) + ' / ' + rows.length
+    : unknown
+      ? unknown + ' 台未确认'
+      : '物理卡 ID';
+  const html = latest.nodes
+    .filter((n) => n.inventory !== false)
+    .map(({ name: title, id: i }) => {
+      let list = rows.filter((r) => r.id === i);
+      const free = list.filter((r) => r.all).length,
+        total = list.length;
+      if (filterFree) list = list.filter((r) => r.all);
+      list.sort((a, b) => Number(b.all) - Number(a.all) || b.free - a.free);
+      return (
+        '<article><div class="pooltop bar"><h3>' +
+        esc(title) +
+        '</h3><span>' +
+        free +
+        ' / ' +
+        total +
+        ' 空闲</span>' +
+        '<button class="localRefresh" data-group="' +
+        i +
+        '" title="只刷新' +
+        title +
+        '" aria-label="只刷新' +
+        title +
+        '" ' +
+        (snapshot.busy ? 'disabled' : '') +
+        '>' +
+        icon('refresh') +
+        '</button></div>' +
+        (list.map(deviceRow).join('') ||
+          '<p class="empty">' + (waiting ? '等待采集结果' : '暂无整机空闲') + '</p>') +
+        '</article>'
+      );
+    })
+    .join('');
+  $('pools').innerHTML = html;
+  $('scan').disabled = snapshot.busy;
+  $('scan').classList.toggle('working', snapshot.busy);
 }
-async function loadIdle(mode,id=null){
- if(stopped||!idleView||document.hidden||idleBusy)return;
- if(!latest){await refresh();if(!latest||!idleView)return}
- idleBusy=true;clearTimeout(timer);
- try{
-  const data=await api('idle',{mode,id});
-  if(mode==='refresh'&&!data.busy)toast('已保留近期结果，未发起新查询');
-  snapshot=data;
-  if(idleView)paintIdle()
- }catch(e){toast(e.message)}
- finally{
-  idleBusy=false;
-  if(idleView&&!document.hidden)timer=setTimeout(()=>loadIdle('poll'),snapshot?.busy?1100:15000)
- }
+async function loadIdle(mode, id = null) {
+  if (stopped || !idleView || document.hidden || idleBusy) return;
+  if (!latest) {
+    await refresh();
+    if (!latest || !idleView) return;
+  }
+  idleBusy = true;
+  clearTimeout(timer);
+  try {
+    const data = await api('idle', { mode, id });
+    if (mode === 'refresh' && !data.busy) toast('已保留近期结果，未发起新查询');
+    snapshot = data;
+    if (idleView) paintIdle();
+  } catch (e) {
+    toast(e.message);
+  } finally {
+    idleBusy = false;
+    if (idleView && !document.hidden)
+      timer = setTimeout(() => loadIdle('poll'), snapshot?.busy ? 1100 : 15000);
+  }
 }
-function changeView(target){
- view=target;idleView=view==='capacity';
- $('inventory').hidden=!idleView;$('connections').hidden=view!=='network';$('history').hidden=view!=='timeline';
- for(const id of ['capacity','network','timeline'])$(id).setAttribute('aria-pressed',String(id===view));
- $('scan').innerHTML=icon('refresh')+(idleView?'刷新空闲':'立即检测');
- $('scan').disabled=idleView?!!snapshot?.busy:!!latest?.scanning;
- $('scan').classList.toggle('working',$('scan').disabled);
- clearTimeout(timer);
- if(idleView){paintIdle();loadIdle('view')}
+function changeView(target) {
+  view = target;
+  idleView = view === 'capacity';
+  $('inventory').hidden = !idleView;
+  $('connections').hidden = view !== 'network';
+  $('history').hidden = view !== 'timeline';
+  for (const id of ['capacity', 'network', 'timeline'])
+    $(id).setAttribute('aria-pressed', String(id === view));
+  $('scan').innerHTML = icon('refresh') + (idleView ? '刷新空闲' : '立即检测');
+  $('scan').disabled = idleView
+    ? !!snapshot?.busy || !!latest?.nodes.every((n) => n.inventory === false)
+    : !!latest?.scanning;
+  $('scan').classList.toggle('working', $('scan').disabled);
+  clearTimeout(timer);
+  if (idleView) {
+    paintIdle();
+    loadIdle('view');
+  }
 }
-for(const id of ['network','capacity','timeline'])$(id).onclick=()=>changeView(id);
-$('only').onclick=()=>{filterFree=!filterFree;$('only').setAttribute('aria-pressed',String(filterFree));paintIdle()};
-
-$('pools').onclick=async e=>{
- const local=e.target.closest('[data-group]');
- if(local)return loadIdle('refresh',Number(local.dataset.group));
- const b=e.target.closest('[data-ip]');if(!b)return;
- await copy(b.dataset.ip)
+for (const id of ['network', 'capacity', 'timeline']) $(id).onclick = () => changeView(id);
+$('only').onclick = () => {
+  filterFree = !filterFree;
+  $('only').setAttribute('aria-pressed', String(filterFree));
+  paintIdle();
 };
-async function statusTick(){
- clearTimeout(nextState);
- if(stopped||document.hidden)return;
- await refresh();
- nextState=setTimeout(statusTick,latest?.nodes.some(n=>n.busy||n.otp)||latest?.scanning?1800:8000)
+
+$('pools').onclick = async (e) => {
+  const local = e.target.closest('[data-group]');
+  if (local) return loadIdle('refresh', Number(local.dataset.group));
+  const b = e.target.closest('[data-ip]');
+  if (!b) return;
+  await copy(b.dataset.ip);
+};
+async function statusTick() {
+  clearTimeout(nextState);
+  if (stopped || document.hidden) return;
+  await refresh();
+  nextState = setTimeout(
+    statusTick,
+    latest?.nodes.some((n) => n.busy || n.otp) || latest?.scanning ? 1800 : 8000,
+  );
 }
-document.addEventListener('visibilitychange',()=>{
- clearTimeout(timer);clearTimeout(nextState);
- if(!document.hidden){
-  statusTick();
-  if(idleView)loadIdle('poll')
- }
+document.addEventListener('visibilitychange', () => {
+  clearTimeout(timer);
+  clearTimeout(nextState);
+  if (!document.hidden) {
+    statusTick();
+    if (idleView) loadIdle('poll');
+  }
 });
 statusTick();
 
+$('enableIdle').onclick = $('configure').onclick = () => act('configure', {});
 
-$('configure').onclick=()=>act('configure',{});
-
-$('stop').onclick=async()=>{
- if(!confirm('停止当前用户的面板和后台巡检？再次打开桌面快捷方式可恢复。'))return;
- try{
-  const result=await api('stop');
-  if(!result.ok)return toast(result.message);
-  stopped=true;
-  clearTimeout(timer);clearTimeout(nextState);
-  sessionStorage.removeItem('access');
-  $('warn').textContent=result.message+'。可以关闭此页。';
-  $('warn').hidden=false;
-  $('connections').hidden=true;
-  document.querySelector('header').hidden=true;
- }catch(e){toast(e.message)}
+$('stop').onclick = async () => {
+  if (!confirm('停止当前用户的面板和后台巡检？再次打开桌面快捷方式可恢复。')) return;
+  try {
+    const result = await api('stop');
+    if (!result.ok) return toast(result.message);
+    stopped = true;
+    clearTimeout(timer);
+    clearTimeout(nextState);
+    sessionStorage.removeItem('access');
+    $('warn').textContent = result.message + '。可以关闭此页。';
+    $('warn').hidden = false;
+    $('connections').hidden = true;
+    document.querySelector('header').hidden = true;
+  } catch (e) {
+    toast(e.message);
+  }
 };
