@@ -887,7 +887,7 @@ def api(action, body):
                 not n["link"]
                 or n["busy"]
                 or (n["hosts"][j]["ms"] or 0) <= 0
-                or now() - n["at"] > 120
+                or not 0 <= int(now()) - n["at"] <= 120
             ):
                 return {"ok": False, "message": "SSH 尚未就绪，请立即检测"}
         try:

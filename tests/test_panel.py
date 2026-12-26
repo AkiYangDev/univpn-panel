@@ -481,8 +481,12 @@ class DesktopFeatures(unittest.TestCase):
             patch.object(panel.sshbridge, "terminal") as launch,
         ):
             self.assertFalse(panel.api("ssh", dict(id=0, host=0))["ok"])
-            panel.state[0].update(link=True, at=panel.now())
+            panel.state[0].update(link=True, at=int(panel.now()))
             panel.state[0]["hosts"][0]["ms"] = 13
+            for delta in (-121, 600):
+                panel.state[0]["at"] = int(panel.now()) + delta
+                self.assertFalse(panel.api("ssh", dict(id=0, host=0))["ok"])
+            panel.state[0]["at"] = int(panel.now())
             for j in (-1, True, "0"):
                 self.assertFalse(panel.api("ssh", dict(id=0, host=j))["ok"])
             self.assertTrue(panel.api("ssh", dict(id=0, host=0))["ok"])
@@ -698,10 +702,72 @@ class RecoveryTests(unittest.TestCase):
                     row = self.inv.view([self.node], mode)["rows"][0]
                     self.assertEqual(row.get("error"), reason)
                 thread.assert_not_called()
-                self.inv.view([self.node], "refresh")
-                thread.assert_called_once()
+                stamp = self.inv.blocked[self.job]["at"]
+                with patch("idle.time.time", return_value=stamp + 59):
+                    self.inv.view([self.node], "refresh")
+                    thread.assert_not_called()
+                with patch("idle.time.time", return_value=stamp + 60):
+                    self.inv.view([self.node], "refresh")
+                    thread.assert_called_once()
             self.run_worker(dict(cards="FFFFFFFF"))
             self.assertNotIn(self.job, self.inv.blocked)
+
+    def test_broken_worker_pipe_releases_inventory(self):
+        inv = self.inv
+        inv.busy = True
+        inv.jobs = {self.job}
+        inv.until = time.monotonic() + 30
+        proc = Mock()
+        proc.stdin.write.side_effect = BrokenPipeError
+        proc.stdin.close.side_effect = BrokenPipeError
+        with (
+            patch("idle.subprocess.Popen", return_value=proc),
+            patch("idle.runtime.command"),
+        ):
+            inv.collect([self.job])
+        self.assertFalse(inv.busy)
+        self.assertFalse(inv.jobs)
+        self.assertEqual(inv.cache[self.job]["error"], "采集器异常")
+        proc.stdout.close.assert_called_once()
+        with patch("idle.threading.Thread") as thread:
+            inv.cache[self.job]["at"] -= 61
+            inv.view([self.node], "refresh")
+            thread.assert_called_once()
+
+    def test_worker_start_failure_releases_inventory(self):
+        with patch("idle.threading.Thread.start", side_effect=RuntimeError):
+            with self.assertRaises(RuntimeError):
+                self.inv.view([self.node], "view")
+        self.assertFalse(self.inv.busy)
+        self.assertFalse(self.inv.jobs)
+
+    def test_snapshot_status_and_limit(self):
+        for code, exc in [(124, TimeoutError), (1, RuntimeError), (127, RuntimeError)]:
+            out = Mock()
+            out.read.return_value = b"partial"
+            out.channel.recv_exit_status.return_value = code
+            self.assertRaises(exc, worker.read_snapshot, out)
+        out = Mock()
+        out.read.return_value = b"x" * 65537
+        self.assertRaises(ValueError, worker.read_snapshot, out)
+        out.channel.recv_exit_status.assert_not_called()
+        out.read.return_value = b"x" * 65536
+        out.channel.recv_exit_status.return_value = 0
+        self.assertEqual(len(worker.read_snapshot(out)), 65536)
+
+    def test_snapshot_command_preserves_failure(self):
+        import shutil, subprocess, metrics
+
+        git = shutil.which("git")
+        bash = Path(git).parent.parent / "bin/bash.exe" if git else None
+        if not bash or not bash.exists():
+            self.skipTest("requires Git Bash")
+        for code in (1, 124):
+            # Replace the remote command with a local function that only returns a status.
+            text = "timeout() { return " + str(code) + "; }\n" + metrics.COMMAND
+            result = subprocess.run([bash, "-c", text], capture_output=True, timeout=8)
+            self.assertEqual(result.returncode, code)
+            self.assertNotIn(b"__HOST__", result.stdout)
 
     def test_invalidated_queue_does_not_dial(self):
         self.inv.dropped.add(self.job)

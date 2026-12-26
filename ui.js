@@ -86,6 +86,12 @@ function reliability(n) {
     '</p></details>'
   );
 }
+function outOfDate(n, now) {
+  return !!n.at && (now - n.at > 120 || now < n.at);
+}
+function canOpen(n, now) {
+  return n.link && !n.busy && !n.otp && !!n.at && !outOfDate(n, now);
+}
 function gateway(n, now) {
   const i = n.id,
     good = n.hosts.filter((h) => h.ms > 0).length;
@@ -93,9 +99,11 @@ function gateway(n, now) {
     ? '等待验证'
     : n.busy
       ? '正在连接'
-      : n.phase === '全部可达' && !n.link
-        ? '链路异常'
-        : n.phase;
+      : outOfDate(n, now)
+        ? '待复检'
+        : n.phase === '全部可达' && !n.link
+          ? '链路异常'
+          : n.phase;
   const tone =
     phase === '全部可达' ? 'ok' : phase === '检查中' ? 'na' : phase === '已断开' ? 'fail' : 'amber';
   const can =
@@ -223,7 +231,7 @@ async function openTerminal(b) {
   }
 }
 
-function serverList(nodes) {
+function serverList(nodes, now = latest.clock) {
   const q = $('find').value.trim().toLowerCase();
   const env = $('environment');
   const names = JSON.stringify(nodes.map((n) => n.name));
@@ -238,7 +246,14 @@ function serverList(nodes) {
   }
   const group = env.value;
   const hosts = nodes.flatMap((n) =>
-    n.hosts.map((h, index) => ({ ...h, index, env: n.name, id: n.id })),
+    n.hosts.map((h, index) => ({
+      ...h,
+      index,
+      env: n.name,
+      id: n.id,
+      ms: canOpen(n, now) || (h.ms < 0 && !outOfDate(n, now)) ? h.ms : null,
+      stale: outOfDate(n, now),
+    })),
   );
   const limit = Math.max(50, Math.ceil(Math.max(...hosts.map((h) => h.ms || 0)) / 50) * 50);
   const rows = hosts.filter(
@@ -249,6 +264,8 @@ function serverList(nodes) {
   );
   const good = rows.filter((h) => h.ms > 0).length;
   $('summary').textContent = problems ? rows.length + ' 台异常' : good + ' / ' + rows.length + ' 可达';
+  if (rows.length && rows.every((h) => h.stale)) $('summary').textContent = '数据已过期';
+  else if (rows.length && rows.every((h) => !nodes[h.id].at)) $('summary').textContent = '检测中';
   $('summary').classList.toggle('issue', good < rows.length);
   env.title = group === '' ? '按环境筛选' : nodes[Number(group)].name;
   if (order) rows.sort((a, b) => (b.ms <= 0) - (a.ms <= 0) || order * (a.ms - b.ms));
@@ -256,7 +273,13 @@ function serverList(nodes) {
     .map((h, j) => {
       const start = !j || rows[j - 1].id !== h.id,
         showEnv = start || order;
-      const elapsed = h.ms > 0 ? h.ms + ' <small>ms</small>' : h.ms === null ? '未检测' : '超时';
+      const elapsed = h.stale
+        ? '已过期'
+        : h.ms > 0
+          ? h.ms + ' <small>ms</small>'
+          : h.ms === null
+            ? '未检测'
+            : '超时';
       const graph =
         h.ms > 0
           ? '<svg aria-hidden="true" viewBox="0 0 100 4" preserveAspectRatio="none"><rect width="100" height="4" rx="2"/><rect width="' +
@@ -357,11 +380,11 @@ function render(d) {
   const nodes = d.nodes,
     otp = nodes.find((n) => n.otp);
   const stamp = Math.min(...nodes.map((n) => n.at)),
-    stale = stamp && d.clock - stamp > 120;
+    stale = nodes.some((n) => outOfDate(n, d.clock));
   $('live').dataset.mode = stale ? 'warn' : d.scanning ? 'busy' : 'ok';
   $('live').textContent = stale ? '巡检超时' : d.scanning ? '检测中' : '上次巡检';
   $('stats').textContent =
-    nodes.filter((n) => n.link && !n.otp && !n.busy).length + ' / ' + nodes.length + ' 已连接';
+    nodes.filter((n) => canOpen(n, d.clock)).length + ' / ' + nodes.length + ' 已连接';
   $('stamp').textContent = stamp ? clock(stamp) : '';
   if (!idleView) $('scan').disabled = d.scanning;
   $('scan').classList.toggle('working', idleView ? !!snapshot?.busy : d.scanning);
@@ -381,11 +404,7 @@ function render(d) {
     });
     if (selector) $('grid').querySelector(selector)?.focus({ preventScroll: true });
   }
-  serverList(nodes);
-  if (stale || !stamp) {
-    $('summary').textContent = stale ? '数据已过期' : '检测中';
-    $('summary').classList.toggle('issue', !!stale);
-  }
+  serverList(nodes, d.clock);
   renderEvents(d);
   if (view === 'timeline') loadQuality();
   if (idleView) paintIdle();
@@ -744,7 +763,14 @@ function deviceRow(r) {
     '</span><time>' +
     info +
     '</time>' +
-    (index < 0 ? '' : terminalButton(node.hosts[index], r.id, index, 'SSH')) +
+    (index < 0
+      ? ''
+      : terminalButton(
+          canOpen(node, latest.clock) ? node.hosts[index] : { ...node.hosts[index], ms: null },
+          r.id,
+          index,
+          'SSH',
+        )) +
     '</div>' +
     (r.host || r.devices ? resources(r) : '')
   );
@@ -823,7 +849,7 @@ function paintIdle() {
     const node = latest.nodes[r.id];
     if (!node?.link || node.busy || !reachable[r.id].has(r.ip))
       return { id: r.id, ip: r.ip, alias: r.alias, error: 'SSH 未就绪' };
-    if (latest.clock - r.at >= (snapshot.ttl || 300) || latest.clock - node.at > 150)
+    if (latest.clock - r.at >= (snapshot.ttl || 300) || outOfDate(node, latest.clock))
       return { id: r.id, ip: r.ip, alias: r.alias, error: '已过期' };
     return r;
   });
@@ -838,7 +864,13 @@ function paintIdle() {
     $('filterMatch').checked,
     filterFree,
     snapshot.busy,
-    latest.nodes.map((n) => [n.inventory, n.watch, n.threshold]),
+    latest.nodes.map((n) => [
+      n.inventory,
+      n.watch,
+      n.threshold,
+      canOpen(n, latest.clock),
+      n.hosts.map((h) => h.ms > 0),
+    ]),
   ]);
   if (signature === lastPaint) return;
   lastPaint = signature;

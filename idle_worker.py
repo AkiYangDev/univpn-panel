@@ -67,13 +67,20 @@ def query(i, ip):
                 auth_timeout=7,
             )
             _, out, err = client.exec_command(COMMAND, timeout=16)
-            data = out.read(65536).decode("utf-8", "replace")
-            code = out.channel.recv_exit_status()
-            if code == 124:
-                raise TimeoutError
-            if code:
-                raise RuntimeError
-            return data
+            return read_snapshot(out)
+
+
+def read_snapshot(out):
+    data = out.read(65537)
+    # A full SSH receive window can block recv_exit_status if more data is pending.
+    if len(data) > 65536:
+        raise ValueError("oversized output")
+    code = out.channel.recv_exit_status()
+    if code == 124:
+        raise TimeoutError
+    if code:
+        raise RuntimeError
+    return data.decode("utf-8", "replace")
 
 
 import re

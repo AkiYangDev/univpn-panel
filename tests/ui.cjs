@@ -155,6 +155,16 @@ const path = require('node:path');
     await pg.selectOption('#environment', '0');
     await pg.click('[data-clear]');
     assert.equal(await pg.locator('.row').count(), 14);
+    await pg.evaluate(() => {
+      latest.nodes[0].at = latest.clock - 121;
+      render(latest);
+    });
+    assert.equal(await pg.locator('#servers [data-terminal="0"]:enabled').count(), 0);
+    assert.equal(await pg.locator('#servers [data-terminal="1"]:enabled').count(), 4);
+    await pg.fill('#find', 'research');
+    assert.equal(await pg.locator('.row .latency span:text("已过期")').count(), 6);
+    await pg.fill('#find', '');
+    await pg.evaluate(() => refresh());
     await pg.click('#r0 summary');
     await pg.evaluate(() => refresh());
     assert.ok(await pg.locator('#r0').evaluate((x) => x.open));
@@ -212,6 +222,7 @@ const path = require('node:path');
       paintIdle();
     });
     assert.equal(await pg.locator('#pools article').first().locator('.resource').count(), 0);
+    assert.equal(await pg.locator('#pools [data-terminal="0"]:enabled').count(), 0);
     await pg.evaluate(() => {
       latest.nodes[0].link = true;
       paintIdle();

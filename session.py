@@ -33,7 +33,7 @@ def status(key):
     ready = (
         node["link"]
         and not node["busy"]
-        and data["clock"] - node["at"] < 120
+        and 0 <= data["clock"] - node["at"] <= 120
         and (host["ms"] or 0) > 0
     )
     return alias, ready, node["at"]

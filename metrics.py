@@ -3,7 +3,7 @@
 import re
 
 COMMAND = """export LC_ALL=C
-timeout 12s nice -n 15 npu-smi info 2>/dev/null
+timeout 12s nice -n 15 npu-smi info 2>/dev/null || exit $?
 printf '\\n__HOST__\\n'
 awk '/^cpu / {print "cpu",$2,$3,$4,$5,$6,$7,$8,$9; exit}' /proc/stat
 awk '/^MemTotal:|^MemAvailable:/ {print $1,$2}' /proc/meminfo

@@ -1,5 +1,6 @@
 """In-memory NPU snapshot shared between tabs. Background polling requires an explicit watch."""
 
+from contextlib import suppress
 import json
 import subprocess
 import threading
@@ -77,8 +78,13 @@ class Inventory:
                             row["error"] = "未采集"
                         selected = group is None or i == group
                         blocked = self.blocked.get(job)
-                        if blocked and (mode != "refresh" or not selected):
-                            selected = False
+                        if blocked:
+                            # A network outage clears samples, not the authentication cooldown.
+                            selected = (
+                                selected
+                                and mode == "refresh"
+                                and stamp - blocked["at"] >= MIN_REFRESH
+                            )
                             row.update(blocked)
                         if selected and (
                             not valid
@@ -94,15 +100,26 @@ class Inventory:
                     self.until = time.monotonic() + 150
                 self.busy = True
                 self.jobs = set(order)
-                threading.Thread(
-                    target=self.collect, args=(order,), daemon=True
-                ).start()
+                try:
+                    threading.Thread(
+                        target=self.collect, args=(order,), daemon=True
+                    ).start()
+                except RuntimeError:
+                    self._reset()
+                    raise
             return dict(
                 busy=self.busy,
                 clock=stamp,
                 ttl=TTL,
                 rows=[dict(r, pending=k in self.jobs) for k, r in rows],
             )
+
+    def _reset(self):
+        # Caller holds self.lock.
+        self.until = 0
+        self.busy = False
+        self.jobs.clear()
+        self.dropped.clear()
 
     def collect(self, order):
         proc = watchdog = None
@@ -154,16 +171,18 @@ class Inventory:
                 for key in self.jobs - self.dropped:
                     self.cache[key] = dict(error="采集器异常", at=int(time.time()))
         finally:
-            if watchdog:
-                watchdog.cancel()
-            if proc and proc.poll() is None:
-                proc.kill()
-            if proc:
-                proc.stdin.close()
-                proc.stdout.close()
-                proc.wait()
-            with self.lock:
-                self.until = 0
-                self.busy = False
-                self.jobs.clear()
-                self.dropped.clear()
+            try:
+                if watchdog:
+                    watchdog.cancel()
+                if proc is not None:
+                    with suppress(OSError):
+                        if proc.poll() is None:
+                            proc.kill()
+                    for stream in (proc.stdin, proc.stdout):
+                        with suppress(OSError):
+                            stream.close()
+                    with suppress(OSError, subprocess.TimeoutExpired):
+                        proc.wait(timeout=4)
+            finally:
+                with self.lock:
+                    self._reset()
