@@ -207,6 +207,8 @@ def validate(groups):
     ports = {PORT}
     gates = set()
     for g in groups:
+        if type(g.get("verify_login", False)) is not bool:
+            raise ValueError("SSH 登录验证开关无效")
         name = required(g["name"], "环境名称")
         if (
             name in names

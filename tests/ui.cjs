@@ -41,8 +41,10 @@ const path = require('node:path');
       })),
     }));
     nodes[1].hosts[2].ms = -1;
+    nodes[0].hosts[2].login = { result: '已验证', at: stamp };
+    nodes[2].hosts[0].login = { result: '认证失败', at: stamp };
     nodes[1].phase = '部分可达';
-    const sshRequests = [];
+    const sshRequests = [], idleModes = [];
     let requests = [],
       errors = [],
       idleFailed = false,
@@ -79,6 +81,11 @@ const path = require('node:path');
           },
         });
       if (u.pathname === '/diagnose') return r.fulfill({ json: { ok: true, message: '测试完成' } });
+      if (u.pathname === '/idle') {
+        idleModes.push(r.request().postDataJSON().mode);
+        if (idleModes.length === 1)
+          return r.fulfill({ json: { rows: [], clock, busy: true, waiting_login: true } });
+      }
       if (u.pathname === '/idle' && idleFailed) return r.fulfill({ status: 500, json: {} });
       if (u.pathname === '/idle')
         return r.fulfill({
@@ -137,6 +144,11 @@ const path = require('node:path');
     assert.equal(await pg.locator('.host').count(), 14);
     assert.equal(await pg.locator('.open').count(), 1);
     assert.equal(await pg.title(), '服务器 VPN');
+    assert.equal(await pg.locator('#servers [data-verified="ok"]').count(), 1);
+    assert.match(await pg.locator('#summary').textContent(), /1 台验证异常/);
+    assert.match(await pg.locator('#servers [data-verified="error"]').getAttribute('title'), /认证失败/);
+    nodes[2].hosts[0].login = { result: '已验证', at: stamp };
+    await pg.evaluate(() => refresh());
     if (process.argv.includes('--screenshots'))
       await pg.screenshot({ path: 'docs/overview.png', fullPage: true });
     for (const width of [768, 860, 950, 1024, 1200, 1440]) {
@@ -175,6 +187,7 @@ const path = require('node:path');
     await pg.click('#dismiss');
     await pg.click('#capacity');
     await pg.waitForSelector('.machine');
+    assert.deepEqual(idleModes.slice(0, 2), ['view', 'view']);
     assert.equal(await pg.locator('.machine').count(), 14);
     if (process.argv.includes('--screenshots'))
       await pg.screenshot({ path: 'docs/inventory.png', fullPage: true });

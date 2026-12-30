@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 from idle import BLOCKED, Inventory
 import reliability as health
+from login_guard import Monitor
 
 import profiles as cfg
 import clients
@@ -160,6 +161,8 @@ def node(i):
 
 
 state = [node(i) for i in IDS]
+monitor = Monitor(GROUPS)
+login_enabled = False
 scanning = False
 pending = {}
 stop_requested = threading.Event()
@@ -301,6 +304,7 @@ def observe(i, phase, link, vals, users, scheduled, blocked=False):
     for j, (h, v) in enumerate(zip(n["hosts"], vals)):
         if not link or not v or v < 0:
             inventory.invalidate((i, j))
+            monitor.dirty.add((i, j))
         h["ms"] = v
     if scheduled or (good and r["since"]):
         try:
@@ -534,6 +538,12 @@ def clear_stale(i, auto=False):
     links = tcp()
     if owner(i, links) != pid or active(i, links) or not owned(i, pid):
         raise RetryLater("代理仍在使用或归属变化，已保留")
+    if auto and (
+        stop_requested.is_set()
+        or time.monotonic() < quiet_until
+        or (shared and pid in bound(i, links))
+    ):
+        raise RetryLater("网络或巡检状态变化，已保留连接")
     p.terminate()
     p.wait(5)
     time.sleep(1)
@@ -744,7 +754,7 @@ def recover(i, auto=False):
 def start(i, auto=False):
     with lock:
         n = state[i]
-        if stop_requested.is_set():
+        if stop_requested.is_set() or (monitor.active and monitor.active[0] == i):
             return False
         if auto and (
             time.monotonic() < quiet_until
@@ -787,7 +797,10 @@ def snapshot():
     return [
         dict(
             n,
-            hosts=[dict(h, ssh=aliases.get((i, j))) for j, h in enumerate(n["hosts"])],
+            hosts=[
+                dict(h, ssh=aliases.get((i, j)), login=monitor.status((i, j), stamp))
+                for j, h in enumerate(n["hosts"])
+            ],
             recheck=max(0, int(checks[i][0] - time.monotonic() + 0.99))
             if checks.get(i)
             else 0,
@@ -901,6 +914,64 @@ def check_capacity(i, threshold, rows):
             return row["ip"], len(ids)
 
 
+def keep_access(stop):
+    from types import SimpleNamespace
+
+    app = SimpleNamespace(
+        tcp=tcp,
+        owned=owned,
+        bound=bound,
+        safe_routes=safe_routes,
+        owner=owner,
+        REVISION=REVISION,
+        lock=lock,
+        state=state,
+        stop_requested=stop_requested,
+        inventory=inventory,
+        log=log,
+    )
+    next_sync = 0
+    issue = None
+    while not stop.wait(1.5):
+        try:
+            if stop_requested.is_set():
+                return
+            if cfg.digest(cfg.groups()) != REVISION:
+                continue
+            if time.monotonic() >= next_sync:
+                next_sync = time.monotonic() + 30
+                try:
+                    mapping, changed = sshbridge.sync(GROUPS)
+                    with lock:
+                        aliases.update(mapping)
+                    if changed:
+                        log(-1, "已修复面板 SSH 配置")
+                    links = tcp()
+                    for i, g in enumerate(GROUPS):
+                        if SOCKS[i]:
+                            clients.remember_profile(g, owner(i, links))
+                    if issue:
+                        log(-1, "SSH 配置同步已恢复")
+                    issue = None
+                except (OSError, ValueError) as e:
+                    if not issue:
+                        log(
+                            -1,
+                            "SSH 配置未同步，请检查生成文件和写入权限 · "
+                            + type(e).__name__,
+                        )
+                    issue = True
+            with lock:
+                if scanning or not login_enabled or time.monotonic() < quiet_until:
+                    continue
+                job = monitor.choose(state, inventory, int(now()), log)
+            if job is not None:
+                monitor.run(app, job)
+        except Exception as exc:
+            log(-1, "登录巡检异常 · " + type(exc).__name__)
+            stop.wait(60)
+
+
 def background(stop):
     previous = None
     last = now()
@@ -913,7 +984,7 @@ def background(stop):
             previous = current
             last = stamp
             with lock:
-                if inventory.busy or not alerts:
+                if inventory.busy or monitor.active or not alerts:
                     continue
                 if cfg.digest(cfg.groups()) != REVISION:
                     continue
@@ -953,6 +1024,7 @@ def tray_state():
 
 
 def services(stop):
+    threading.Thread(target=keep_access, args=(stop,), daemon=True).start()
     threading.Thread(target=background, args=(stop,), daemon=True).start()
     try:
         tray.run(show, tray_state, api, network_changed, stop)
@@ -985,7 +1057,7 @@ def loop():
 def api(action, body):
     if action == "stop":
         with lock:
-            if inventory.busy or any(n["busy"] for n in state):
+            if inventory.busy or monitor.active or any(n["busy"] for n in state):
                 return {"ok": False, "message": "正在查询或连接，请稍后重试"}
             stop_requested.set()
             return {"ok": True, "message": "已停止后台巡检，VPN 客户端独立运行"}
@@ -1002,6 +1074,12 @@ def api(action, body):
         with lock:
             if cfg.digest(cfg.groups()) != REVISION:
                 raise ValueError()
+            if monitor.active is not None:
+                snapshot_rows = inventory.view(state, "poll", i)
+                if snapshot_rows is not None:
+                    snapshot_rows["busy"] = True
+                    snapshot_rows["waiting_login"] = True
+                return snapshot_rows
             return inventory.view(state, body.get("mode"), i)
     if action == "state":
         with lock:
@@ -1027,6 +1105,7 @@ def api(action, body):
     if action == "diagnose":
         text = diagnose(i)
         with lock:
+            text += "\n\n最近一次 SSH 登录验证\n" + monitor.report(i, int(now()))
             if state[i].get("detail"):
                 text += "\n最近一次异常检测 · " + state[i]["detail"]
         try:
@@ -1189,6 +1268,7 @@ def show():
 
 
 def main():
+    global login_enabled
     import msvcrt
 
     singleton = open(DATA / "panel.lock", "a+b")
@@ -1224,6 +1304,11 @@ def main():
         aliases.update(sshbridge.generate(GROUPS))
     except (OSError, ValueError):
         log(-1, "生成 SSH 配置失败，请检查安装路径和写入权限")
+    try:
+        monitor.load(inventory)
+        login_enabled = True
+    except (OSError, ValueError, TypeError, KeyError):
+        log(-1, "登录记录无法读取，已暂停自动登录验证")
     service_stop = threading.Event()
     service = threading.Thread(target=services, args=(service_stop,), daemon=True)
     service.start()
@@ -1240,6 +1325,7 @@ def main():
             if (
                 not scanning
                 and not inventory.busy
+                and monitor.active is None
                 and not any(n["busy"] for n in state)
             ):
                 try:

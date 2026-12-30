@@ -1,6 +1,5 @@
 """Short-lived, read-only SSH worker. No credentials or raw process tables in the result."""
 
-import socket
 import sys
 import logging
 import json
@@ -15,22 +14,7 @@ logging.getLogger("paramiko").setLevel(logging.CRITICAL)
 from metrics import COMMAND, host, devices
 
 
-def dial(ip, port):
-    sock = socket.create_connection((panel.HOST, port), 6)
-    try:
-        with sock.makefile("rb") as stream:
-            sock.sendall(bytes([5, 1, 0]))
-            if stream.read(2) != bytes([5, 0]):
-                raise ConnectionError
-            sock.sendall(bytes([5, 1, 0, 1]) + socket.inet_aton(ip) + bytes([0, 22]))
-            reply = stream.read(4)
-            if reply[:2] != bytes([5, 0]) or reply[3] not in (1, 4):
-                raise ConnectionError
-            stream.read(6 if reply[3] == 1 else 18)
-        return sock
-    except Exception:
-        sock.close()
-        raise
+from ssh_access import login, dial as dial
 
 
 def query(i, ip):
@@ -38,36 +22,9 @@ def query(i, ip):
         raise ValueError
     group = panel.GROUPS[i]
     (h,) = [host for host in group["hosts"] if host["ip"] == ip]
-    known = Path.home() / ".ssh" / "known_hosts"
-    if not h["user"]:
-        raise LookupError()
-    with paramiko.SSHClient() as client:
-        if not known.exists():
-            raise ValueError("key")
-        client.load_host_keys(str(known))
-        client.set_missing_host_key_policy(paramiko.RejectPolicy())
-        if not client.get_host_keys().lookup(ip):
-            raise ValueError("key")
-        password = None
-        if h.get("secret"):
-            password = panel.cfg.unseal(
-                h["secret"], panel.cfg.identity(group, h)
-            ).decode()
-        port = panel.SOCKS[i]
-        with dial(ip, port) if port else socket.create_connection((ip, 22), 6) as sock:
-            client.connect(
-                ip,
-                username=h["user"],
-                password=password,
-                sock=sock,
-                allow_agent=password is None,
-                look_for_keys=password is None,
-                timeout=7,
-                banner_timeout=7,
-                auth_timeout=7,
-            )
-            _, out, err = client.exec_command(COMMAND, timeout=16)
-            return read_snapshot(out)
+    with login(group, h) as client:
+        _, out, _ = client.exec_command(COMMAND, timeout=16)
+        return read_snapshot(out)
 
 
 def read_snapshot(out):

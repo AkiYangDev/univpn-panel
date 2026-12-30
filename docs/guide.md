@@ -21,7 +21,7 @@
 
 **在终端里连接服务器**
 
-面板不会改系统代理、路由或你已有的 SSH 配置。使用外部 SSH 客户端时，给对应的会话指定上表中的 SOCKS5 地址和端口。直接运行 `ssh 用户名@IP` 不会自动走面板的代理。
+面板不会改系统代理、路由或你已有的 SSH 配置。使用外部 SSH 客户端时，给对应的会话指定上表中的 SOCKS5 地址和端口。默认情况下，直接运行 `ssh 用户名@IP` 不会自动走面板的代理。想按 IP 连接，可以选用下面的扩展配置。
 
 ## 使用生成的 SSH 配置
 
@@ -36,6 +36,26 @@ ssh -F $conf vpn-node-02
 ```
 
 第一条应显示目标 IP、用户名和面板的代理命令。VS Code 的 Remote-SSH 可以在 `Remote.SSH: Config File` 中选择这份文件。使用默认 OpenSSH 配置的其他工具，可在个人配置开头自行添加 `Include`，指向这个文件的实际绝对路径。请勿直接修改生成文件，重载会重新生成。
+
+### 用短别名或 IP 连接
+
+扩展配置 `ssh_config_full` 额外支持短别名和 IP。沿用上面的例子，在 PowerShell 里先检查选路。
+
+```powershell
+$full = "$env:LOCALAPPDATA\UniVPNPanel\ssh_config_full"
+ssh -F $full -G node-02 | Select-String '^(hostname|user|proxycommand) '
+ssh -F $full -G 198.51.100.22 | Select-String '^(hostname|user|proxycommand) '
+```
+
+两条输出里的 `hostname` 应该都是 `198.51.100.22`，`proxycommand` 都应包含 `sshbridge`。确认后用 `ssh -F $full node-02` 连接。短别名建议只用英文字母、数字、下划线、点和连字符。多个环境的 IP 或短别名重复时，改用面板终端图标上显示的完整别名。
+
+需要让其他调用 Windows OpenSSH 的工具也使用扩展配置时，先确认它们使用的是同一份个人配置。用下面的命令输出一行 `Include`，核对没有和原有主机名冲突再把它放到 `$HOME\.ssh\config` 的开头。两份生成文件选一份即可。取消接入时移除这一行。
+
+```powershell
+'Include "' + $full.Replace('\', '/') + '"'
+```
+
+后台约每 30 秒检查生成文件，缺失或被改动时会重建。不会改写你的个人 SSH 配置。新增服务器后，如果 uvpn 仍在使用启动时的访问清单，等现有连接结束后重新连接该网关。直接使用 Python socket 或 Paramiko 的脚本需要单独配置代理。
 
 每条连接都先检查指定网卡或代理归属。检查不通过会退出，避免流量走错网关。SSH 密钥和终端密码由 OpenSSH 处理，面板中为 NPU 查询保存的密码不会传入终端。
 
@@ -104,6 +124,18 @@ $server = Read-Host "目标服务器 IPv4"
 Find-NetRoute -RemoteIPAddress $server | Format-Table InterfaceIndex, InterfaceAlias, DestinationPrefix
 Get-NetAdapter | Format-Table ifIndex, Name, InterfaceDescription, Status
 ```
+
+## 验证 SSH 登录
+
+「可达」表示收到了 SSH 服务的响应。要确认账号能登录并执行命令，可为需要的环境单独开启验证。升级后默认关闭。
+
+1. 先通过可信渠道核对主机密钥，确认本机 `known_hosts` 已有对应 IP 的记录。在配置窗口填好 SSH 用户名，用「SSH 密码…」保存本机密码。
+2. 勾选「自动维护时用已保存的密码验证本组 SSH 登录」，保存，并在面板上打开对应网关的「自动维护」。分享清单时不会带上验证开关或密码。
+3. 在「连接状态」查看终端图标旁的标记。绿点表示最近一次登录及命令检查通过，红点表示出现异常。悬停查看原因和时间，点网关旁的「诊断」看整组。可用「只看异常」筛选。
+
+正常时每台约 6 小时检查一次，复用新近成功的资源查询。后台逐台验证，不会在每轮网络巡检时登录。断线恢复后会提前复查，两次主动验证至少间隔 5 分钟。验证使用已保存的密码，执行 `printf SSH_OK`，等待命令响应最多 20 秒。登录成功但命令超时会单独标出。
+
+认证失败、主机密钥未核对或已变化时，面板会暂停对应主机的自动登录验证，重启后仍保留暂停状态。先核对账号和密钥。密码错误时重新保存正确密码。已开启资源查询的环境也可在确认后从「机器空闲」手动刷新，成功后恢复验证。登录异常本身不会触发 VPN 重连。
 
 ## 连接状态怎么看
 

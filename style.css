@@ -1130,6 +1130,23 @@ html {
     padding-right: 3px;
   }
 }
+.sshCell .terminal {
+  position: relative;
+}
+.sshCell .terminal:not([data-verified="unknown"])::after {
+  content: '';
+  position: absolute;
+  width: 6px;
+  height: 6px;
+  right: 0;
+  bottom: 3px;
+  border: 1px solid white;
+  border-radius: 50%;
+  background: var(--good);
+}
+.sshCell .terminal[data-verified="error"]::after {
+  background: var(--error);
+}
 #explain {
   white-space: pre-line;
   overflow-wrap: anywhere;

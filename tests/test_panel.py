@@ -830,6 +830,10 @@ class EditorFlow(unittest.TestCase):
         pick = editor.widgets["pick"][1]
         with patch.object(configure.messagebox, "askyesno", return_value=False) as ask:
             self.assertTrue(editor.can_leave())
+            self.assertFalse(editor.verify_login.get())
+            editor.verify_login.set(True)
+            self.assertFalse(editor.can_leave())
+            editor.verify_login.set(False)
             editor.fields["password"].set("example")
             self.assertFalse(editor.can_leave())
             editor.fields["password"].set("")
@@ -848,6 +852,7 @@ class EditorFlow(unittest.TestCase):
             self.assertEqual(editor.index, 1)
             self.assertNotIn(" unsaved-draft", editor.hosts.get("1.0", "end"))
             self.assertTrue(editor.can_leave())
+            self.assertFalse(editor.verify_login.get())
             from tkinter import TclError
 
             self.assertRaises(TclError, editor.hosts.edit_undo)
@@ -1040,3 +1045,143 @@ class NetworkStability(unittest.TestCase):
         ):
             self.assertRaises(panel.RetryLater, panel.clear_stale, 1, True)
             proc.return_value.terminate.assert_not_called()
+
+
+class AccessTests(unittest.TestCase):
+    def test_verify_opt_in(self):
+        import login_guard
+
+        g = fixture("uvpn", 11)
+        g["hosts"][0]["secret"] = "mock"
+        self.assertFalse(login_guard.Monitor([g]).keys)
+        g["verify_login"] = True
+        self.assertIn((0, 0), login_guard.Monitor([g]).keys)
+        import sharing
+
+        self.assertNotIn("verify_login", sharing.export_group(g))
+        g["verify_login"] = "false"
+        with self.assertRaises(ValueError):
+            cfg.validate([g])
+
+    def test_waiting_inventory_keeps_request(self):
+        with (
+            patch.object(panel.monitor, "active", (1, 0)),
+            patch.object(panel.inventory, "view", return_value={"rows": []}) as view,
+        ):
+            reply = panel.api("idle", {"mode": "refresh", "id": 1})
+            self.assertTrue(reply["waiting_login"])
+            self.assertTrue(reply["busy"])
+            view.assert_called_once_with(panel.state, "poll", 1)
+
+    def test_sync_config_roundtrip(self):
+        import sshbridge
+
+        groups = [fixture("uvpn", 11), fixture("unispoke", 12)]
+        aliases, _ = sshbridge.sync(groups)
+        default = (cfg.DATA / "ssh_config").read_text("utf8")
+        self.assertIn("Host vpn-node-11\n", default)
+        self.assertNotIn("Host vpn-node-11 198.", default)
+        path = cfg.DATA / "ssh_config_full"
+        text = path.read_text("utf8")
+        self.assertIn("Host vpn-node-11 198.51.100.11 node-11", text)
+        self.assertIn("ProxyCommand", text)
+        self.assertNotIn("StrictHostKeyChecking no", text)
+        self.assertFalse(sshbridge.sync(groups)[1])
+        path.write_text("bad", "utf8")
+        self.assertTrue(sshbridge.sync(groups)[1])
+        self.assertEqual(path.read_text("utf8"), text)
+        groups[1]["hosts"][0]["ip"] = groups[0]["hosts"][0]["ip"]
+        sshbridge.sync(groups)
+        self.assertNotIn(" 198.51.100.11 ", path.read_text("utf8"))
+        self.assertIn('"ambiguous"', path.read_text("utf8"))
+
+    def test_logged_in_slow_command_is_not_auth_failure(self):
+        import ssh_access
+
+        with patch.object(ssh_access, "login") as login:
+            client = login.return_value.__enter__.return_value
+            client.exec_command.side_effect = TimeoutError
+            self.assertEqual(ssh_access.verify({}, {}), "已登录，命令超时")
+            client.exec_command.assert_called_once_with("printf SSH_OK", timeout=20)
+
+    def test_persistent_auth_pause(self):
+        from login_guard import Monitor
+        import idle
+
+        g = fixture("uvpn", 13)
+        g["verify_login"] = True
+        h = g["hosts"][0]
+        h["secret"] = "mock"
+        m = Monitor([g])
+        m.record((0, 0), "认证失败", 100)
+        m2 = Monitor([g])
+        inv = idle.Inventory()
+        m2.load(inv)
+        self.assertFalse(m2.due((0, 0), 86400))
+        self.assertIn((0, 0), inv.blocked)
+        m2.record((0, 0), "已验证", 101)
+        self.assertFalse(m2.due((0, 0), 500))
+        m2.dirty.add((0, 0))
+        self.assertFalse(m2.due((0, 0), 200))
+        self.assertTrue(m2.due((0, 0), 500))
+
+    def test_credential_and_host_key_errors(self):
+        import paramiko, ssh_access
+
+        for exc, kind in [
+            (paramiko.AuthenticationException(), "认证失败"),
+            (ValueError("key"), "未核对密钥"),
+            (TimeoutError(), "登录未完成"),
+        ]:
+            with patch.object(ssh_access, "login", side_effect=exc):
+                self.assertEqual(ssh_access.verify({}, {}), kind)
+
+    def test_stale_proxy_revalidation(self):
+        # A new client arrives during the final gateway test.
+        with (
+            patch.object(panel, "tcp", return_value=[]),
+            patch.object(panel, "owner", return_value=123),
+            patch.object(panel, "owned", return_value=True),
+            patch.object(panel, "active", side_effect=[0, 0, 1]),
+            patch.object(panel, "probe", return_value=-1),
+            patch.object(panel, "gateway_status", return_value="网关端口可达"),
+            patch.object(panel, "quiet_until", 0),
+            patch.object(panel, "shared", False),
+            patch.object(panel.time, "sleep"),
+            patch.object(panel.psutil, "Process") as proc,
+        ):
+            with self.assertRaises(panel.RetryLater):
+                panel.clear_stale(1, True)
+            proc.return_value.terminate.assert_not_called()
+
+    def test_only_owned_stale_process(self):
+        with (
+            patch.object(panel, "tcp", return_value=[]),
+            patch.object(panel, "owner", return_value=123),
+            patch.object(panel, "owned", return_value=True),
+            patch.object(panel, "active", return_value=0),
+            patch.object(panel, "probe", return_value=-1),
+            patch.object(panel, "gateway_status", return_value="网关端口可达"),
+            patch.object(panel, "quiet_until", 0),
+            patch.object(panel, "shared", False),
+            patch.object(panel.time, "sleep"),
+            patch.object(panel.psutil, "Process") as proc,
+        ):
+            panel.clear_stale(1, True)
+            proc.assert_called_once_with(123)
+            proc.return_value.terminate.assert_called_once()
+
+    def test_scope_does_not_adopt_changed_process(self):
+        import clients
+
+        g = fixture("unispoke", 20)
+        p = clients.ownership_path(g)
+        record = [123, 100, cfg.tunnel_key(g)]
+        p.write_text(json.dumps(record))
+        with patch.object(clients, "owned", return_value=True):
+            clients.remember_profile(g, 123)
+        g["hosts"].append(dict(ip="198.51.100.101"))
+        self.assertTrue(clients.same_client(g, record, p))
+        self.assertFalse(clients.same_client(g, [123, 101, record[2]], p))
+        g["port"] += 1
+        self.assertFalse(clients.same_client(g, record, p))

@@ -121,6 +121,9 @@ function gateway(n, now) {
       note += '。' + (n.retry > now ? '最早 ' + clock(n.retry) + ' 重试' : '等待下轮巡检');
     if (n.since && note) note += '（首次异常 ' + historyTime(n.since, now) + '）';
   }
+  const badLogin = n.hosts.filter((h) => h.ms > 0 && authProblem(h));
+  if (badLogin.length && !n.busy && !n.otp)
+    note = badLogin[0].alias + ' · ' + badLogin[0].login.result + '，请查看诊断';
   if (n.recheck && !n.busy && !n.hold && !n.otp)
     note = (note || '等待复检') + ' · 约 ' + n.recheck + ' 秒后复检';
   const act = (a, t, c = '', label = '') =>
@@ -180,6 +183,15 @@ function gateway(n, now) {
 let order = 0,
   view = 'network',
   problems = false;
+function authProblem(h) {
+  return h.login?.at && h.login.result !== '已验证';
+}
+function authTitle(h) {
+  if (!h.login) return '';
+  const r = h.login;
+  const timing = r.elapsed != null ? ' · 登录及命令共 ' + r.elapsed + ' 秒' : '';
+  return 'SSH 登录' + (r.at ? ' ' + clock(r.at) : '') + ' · ' + r.result + timing;
+}
 function terminalButton(h, id, index, label = '') {
   const offline = !(h.ms > 0);
   const title = offline
@@ -188,7 +200,8 @@ function terminalButton(h, id, index, label = '') {
       ? '打开 SSH · ' + h.ssh
       : '请先在配置中填写 SSH 用户名';
   return (
-    '<button class="terminal" ' +
+    '<button class="terminal" data-verified="' +
+    (!offline && h.login?.result === '已验证' ? 'ok' : authProblem(h) ? 'error' : 'unknown') + '" ' +
     (offline ? 'disabled ' : '') +
     'data-terminal="' +
     id +
@@ -199,7 +212,7 @@ function terminalButton(h, id, index, label = '') {
     '-' +
     h.ip +
     '" title="' +
-    esc(title) +
+    esc(h.login ? title + ' · ' + authTitle(h) : title) +
     '" aria-label="SSH 登录 ' +
     h.ip +
     '"><svg viewBox="0 0 20 20"><rect x="1" y="3" width="18" height="14" rx="2"/><path d="m5 7 3 3-3 3m5 0h4"/></svg>' +
@@ -261,14 +274,21 @@ function serverList(nodes, now = latest.clock) {
   const rows = hosts.filter(
     (h) =>
       (group === '' || String(h.id) === group) &&
-      (!problems || !(h.ms > 0)) &&
+      (!problems || !(h.ms > 0) || authProblem(h)) &&
       [h.ip, h.alias, h.env].some((v) => v.toLowerCase().includes(q)),
   );
   const good = rows.filter((h) => h.ms > 0).length;
   $('summary').textContent = problems ? rows.length + ' 台异常' : good + ' / ' + rows.length + ' 可达';
   if (rows.length && rows.every((h) => h.stale)) $('summary').textContent = '数据已过期';
   else if (rows.length && rows.every((h) => !nodes[h.id].at)) $('summary').textContent = '检测中';
-  $('summary').classList.toggle('issue', good < rows.length);
+  const authFailures = rows.filter((h) => h.ms > 0 && authProblem(h)).length;
+  const verified = rows.filter((h) => h.ms > 0 && h.login?.result === '已验证').length;
+  if (!problems && rows.some((h) => h.login) && good) {
+    $('summary').textContent += authFailures
+      ? ' · ' + authFailures + ' 台验证异常'
+      : ' · ' + verified + ' 台登录已验证';
+  }
+  $('summary').classList.toggle('issue', good < rows.length || authFailures > 0);
   env.title = group === '' ? '按环境筛选' : nodes[Number(group)].name;
   if (order) rows.sort((a, b) => (b.ms <= 0) - (a.ms <= 0) || order * (a.ms - b.ms));
   const html = rows
@@ -1072,7 +1092,11 @@ async function loadIdle(mode, id = null) {
     idleBusy = false;
     if (!stopped && idleView && !document.hidden)
       timer = setTimeout(
-        () => loadIdle($('monitor').checked && !snapshot?.busy ? 'monitor' : 'poll'),
+        () => {
+          if (snapshot?.waiting_login && ['view', 'refresh'].includes(mode))
+            return loadIdle(mode, id);
+          return loadIdle($('monitor').checked && !snapshot?.busy ? 'monitor' : 'poll');
+        },
         snapshot?.busy ? 1100 : 15000,
       );
   }

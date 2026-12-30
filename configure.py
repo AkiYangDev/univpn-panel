@@ -186,10 +186,18 @@ class Editor:
         self.hosts.pack(fill="both", expand=True)
         body.rowconfigure(self.row, weight=1)
         self.row += 1
+        self.verify_login = BooleanVar(value=False)
         self.startup = BooleanVar(value=self.shortcut(True).exists())
+        options = ttk.Frame(body)
+        options.grid(row=self.row, column=0, columnspan=3, sticky="w", pady=9)
         ttk.Checkbutton(
-            body, text="登录 Windows 后在后台巡检", variable=self.startup
-        ).grid(row=self.row, column=0, columnspan=2, sticky="w", pady=9)
+            options, text="登录 Windows 后在后台巡检", variable=self.startup
+        ).pack(side="left", padx=(0, 20))
+        ttk.Checkbutton(
+            options,
+            text="自动维护时用已保存的密码验证本组 SSH 登录",
+            variable=self.verify_login,
+        ).pack(side="left")
         self.row += 1
         actions = ttk.Frame(body)
         actions.grid(row=self.row, column=0, columnspan=3, sticky="ew")
@@ -217,6 +225,7 @@ class Editor:
             ),
             self.hosts.get("1.0", "end-1c"),
             self.startup.get(),
+            self.verify_login.get(),
         )
 
     def can_leave(self):
@@ -290,6 +299,7 @@ class Editor:
                 return
         self.index = pick.current()
         g = self.items[self.index] if self.index < len(self.items) else {}
+        self.verify_login.set(g.get("verify_login") is True)
         for k, v in self.fields.items():
             if k != "pick":
                 v.set(g.get(k, ""))
@@ -425,6 +435,7 @@ class Editor:
             user=v["user"],
             gateway=v["gateway"],
             board=BOARDS[v["board"]],
+            verify_login=self.verify_login.get() is True,
             exe=str(exe.resolve()),
         )
         old = self.items[self.index] if self.index < len(self.items) else {}

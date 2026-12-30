@@ -34,6 +34,39 @@ def ownership_path(g):
     )
 
 
+def remember_profile(g, pid):
+    # Preserve proof of a verified running client across edits to the host list.
+    import json
+
+    if not pid or not owned(g, pid):
+        return
+    path = ownership_path(g)
+    record = json.loads(path.read_text("utf8"))
+    if record[2] != cfg.tunnel_key(g):
+        return
+    stamp = path.with_suffix(".scope")
+    expected = dict(owner=record, scope=scope_key(g))
+    if not stamp.exists() or json.loads(stamp.read_text("utf8")) != expected:
+        # Do not race the client's own atomic pid-file replacement.
+        tmp = stamp.with_suffix(".scope-new")
+        tmp.write_text(json.dumps(expected), "utf8")
+        tmp.replace(stamp)
+
+
+def scope_key(g):
+    return cfg.digest([cfg.identity(g), g.get("port"), g.get("adapter")])
+
+
+def same_client(g, record, path):
+    import json
+
+    try:
+        stamp = json.loads(path.with_suffix(".scope").read_text("utf8"))
+        return stamp == dict(owner=record, scope=scope_key(g))
+    except (OSError, ValueError, TypeError):
+        return False
+
+
 def ownership(g, pid):
     if not pid:
         return False, "本地代理未监听"
@@ -58,7 +91,9 @@ def ownership(g, pid):
         ):
             return False, "代理启动记录无效"
         owner, created, profile = record
-        if profile != cfg.tunnel_key(g):
+        if profile != cfg.tunnel_key(g) and not same_client(
+            g, record, ownership_path(g)
+        ):
             return False, "现有代理与当前网关配置不一致"
         if owner == pid:
             if p.create_time() != created:

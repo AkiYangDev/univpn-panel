@@ -4,6 +4,8 @@
 !/configure.py
 !/idle.py
 !/idle_worker.py
+!/login_guard.py
+!/ssh_access.py
 !/official.py
 !/panel.py
 !/profiles.py
