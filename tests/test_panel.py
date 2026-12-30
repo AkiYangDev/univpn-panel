@@ -865,3 +865,178 @@ class EditorFlow(unittest.TestCase):
             first.close()
         with configure.editor_lock() as third:
             self.assertFalse(third.closed)
+
+
+class ProxyChecks(unittest.TestCase):
+    def test_process_identity(self):
+        import clients
+
+        g = panel.GROUPS[1]
+        exe = Path(g["exe"])
+        record = Mock()
+        pid = 42
+        with (
+            patch.object(clients, "client", return_value=exe),
+            patch.object(clients, "ownership_path", return_value=record),
+            patch.object(clients.psutil, "Process") as proc,
+        ):
+            proc.return_value.exe.return_value = str(exe)
+            proc.return_value.create_time.return_value = 12.0
+            key = cfg.tunnel_key(g)
+            record.read_text.return_value = json.dumps([pid, 12.0, key])
+            self.assertTrue(clients.owned(g, pid))
+            for bad in ([pid, 11.0, key], [43, 12.0, key], [pid, 12.0, "other"], {}):
+                record.read_text.return_value = json.dumps(bad)
+                self.assertFalse(clients.owned(g, pid))
+            record.read_text.return_value = json.dumps([pid, 12.0, key])
+            proc.return_value.exe.return_value = str(exe.with_name("other.exe"))
+            self.assertFalse(clients.owned(g, pid))
+
+    def test_connected_proxy_without_ssh(self):
+        with (
+            patch.object(panel, "network_signature", return_value=("local",)),
+            patch.object(panel.cfg, "best", return_value=3),
+            patch.object(panel, "tcp", return_value=[]),
+            patch.object(panel, "owner", return_value=88),
+            patch.object(panel, "bound", return_value=[88]),
+            patch.object(panel, "owned", return_value=True),
+            patch.object(panel, "state", [panel.node(i) for i in panel.IDS]),
+        ):
+            self.assertIn("代理与网关已有连接", panel.diagnose(1))
+
+
+class NetworkStability(unittest.TestCase):
+    def setUp(self):
+        for key, val in dict(
+            settings=dict(auto=[True] * 4, last=[0] * 4),
+            checks={},
+            pending={},
+            quiet_until=0,
+            shared=False,
+            requests=set(),
+            wake=Mock(),
+        ).items():
+            self.enterContext(patch.object(panel, key, val))
+        self.enterContext(
+            patch.object(panel, "state", [panel.node(i) for i in panel.IDS])
+        )
+        for key in (
+            "notify",
+            "persist",
+            "log",
+            "tcp",
+            "wifi_evidence",
+            "start",
+        ):
+            self.enterContext(patch.object(panel, key))
+        panel.tcp.return_value = []
+        panel.wifi_evidence.return_value = False
+        self.enterContext(patch.object(panel.quality, "store"))
+        self.enterContext(
+            patch.object(panel, "path_detail", return_value="本机代理未监听")
+        )
+        self.probe = self.enterContext(patch.object(panel, "check"))
+        self.gate = self.enterContext(
+            patch.object(panel, "gateway_status", return_value="网关端口可达")
+        )
+        self.down = ("已断开", False, [None], 0)
+        self.up = ("全部可达", True, [30], 0)
+
+    def test_fast_checks_do_not_increase_failure_count(self):
+        self.probe.return_value = self.down
+        panel.scan([1])
+        t = panel.checks[1][0]
+        self.assertFalse(panel.due_checks(t - 1))
+        self.assertEqual(panel.due_checks(t), {1})
+        panel.scan([1], False)
+        self.assertEqual(panel.state[1]["fail"], 1)
+        self.assertEqual(panel.due_checks(t + 15), {1})
+        self.probe.return_value = self.up
+        panel.scan([1], False)
+        self.assertNotIn(1, panel.checks)
+        self.assertEqual(panel.state[1]["fail"], 0)
+        panel.start.assert_not_called()
+        self.assertFalse(panel.policy(1)["since"])
+
+    def test_simultaneous_loss_and_return(self):
+        for n in panel.state:
+            n["fail"] = 2
+        panel.wifi_evidence.return_value = True
+        self.probe.return_value = self.down
+        panel.scan()
+        self.assertTrue(panel.shared)
+        self.assertGreater(panel.quiet_until, time.monotonic())
+        self.assertTrue(any("8003" in c.args[1] for c in panel.log.call_args_list))
+        panel.start.assert_not_called()
+        self.probe.return_value = self.up
+        panel.scan(scheduled=False)
+        self.assertFalse(panel.shared)
+        self.assertFalse(panel.checks)
+        self.assertTrue(all(n["fail"] == 0 for n in panel.state))
+
+    def test_shared_failure_protects_link_only_while_needed(self):
+        self.probe.return_value = ("SSH 超时", True, [-1], 0)
+        panel.scan([1, 2])
+        panel.quiet_until = 0
+        panel.scan([1])
+        panel.scan([1])
+        self.assertTrue(panel.shared)
+        panel.start.assert_not_called()
+        self.probe.return_value = self.up
+        panel.scan([2], scheduled=False)
+        self.assertFalse(panel.shared)
+        self.probe.return_value = self.down
+        panel.scan([1])
+        panel.start.assert_called_once_with(1, True)
+
+    def test_failed_gateway_does_not_login(self):
+        self.probe.return_value = self.down
+        self.gate.return_value = "网关端口未响应"
+        for _ in range(5):
+            panel.scan([1])
+        panel.start.assert_not_called()
+        self.gate.return_value = "网关端口可达"
+        panel.scan([1])
+        panel.start.assert_called_once_with(1, True)
+
+    def test_resume_rechecks_and_pauses(self):
+        panel.network_changed()
+        self.assertGreater(panel.quiet_until, time.monotonic())
+        self.assertEqual(panel.requests, set(panel.IDS))
+        self.probe.return_value = self.down
+        panel.state[2]["fail"] = 2
+        panel.scan([2])
+        panel.start.assert_not_called()
+
+    def test_no_probe_while_mfa(self):
+        panel.state[2].update(busy=True, otp=True)
+        panel.scan([2])
+        self.probe.assert_not_called()
+        panel.start.assert_not_called()
+
+    def test_code_reminder_does_not_resubmit(self):
+        p = Mock()
+        p.poll.return_value = None
+        panel.pending[2] = p
+        panel.state[2].update(otp=True, expiry=200)
+        with (
+            patch.object(panel, "now", side_effect=[100, 101, 140, 141, 180, 181, 200]),
+            patch.object(panel.time, "sleep"),
+            patch.object(panel.tray, "otp_notice", return_value=True) as notice,
+            patch.object(panel.tray, "clear_notice") as end,
+        ):
+            panel.wait_for_code(2, p)
+        self.assertEqual([c.args[1] for c in notice.call_args_list], [100, 60, 20])
+        p.stdin.write.assert_not_called()
+        panel.notify.assert_not_called()
+        end.assert_called_once()
+
+    def test_active_socket_prevents_termination(self):
+        with (
+            patch.object(panel, "owner", return_value=34),
+            patch.object(panel, "owned", return_value=True),
+            patch.object(panel, "active", return_value=1),
+            patch.object(panel.psutil, "Process") as proc,
+        ):
+            self.assertRaises(panel.RetryLater, panel.clear_stale, 1, True)
+            proc.return_value.terminate.assert_not_called()

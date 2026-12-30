@@ -1308,3 +1308,8 @@ input[type='checkbox'] {
   color: var(--muted);
   background: transparent;
 }
+
+#ttl.ending {
+  color: var(--error);
+  font-weight: 600;
+}

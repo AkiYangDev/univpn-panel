@@ -238,12 +238,22 @@ const path = require('node:path');
     await pg.evaluate(() => {
       const next = structuredClone(latest);
       Object.assign(next.nodes[1], { otp: true, busy: true, expiry: next.clock + 40 });
+      latest = next;
       render(next);
     });
     await pg.waitForSelector('#otp');
+    assert.match(await pg.title(), /验证区.*剩余/);
+    assert.match(await pg.locator('#ttl').textContent(), /剩余/);
     await pg.click('#later');
     assert.ok(await pg.locator('#inventory').isVisible());
     await pg.click('#pendingCode');
+    await pg.evaluate(() => {
+      challenge.until = Date.now() - 1;
+      tickCode();
+      render(latest);
+    });
+    assert.ok(await pg.locator('#send').isDisabled());
+    assert.match(await pg.title(), /超时/);
     await pg.waitForSelector('#otp');
     await pg.keyboard.press('Escape');
     await pg.waitForSelector('#otp', { state: 'hidden' });
@@ -273,6 +283,11 @@ const path = require('node:path');
       render(next);
     });
     assert.ok((await pg.locator('#otp-title').textContent()).startsWith('验证区'));
+    await pg.evaluate(() => {
+      challenge.until = Date.now() + 18000;
+      tickCode();
+    });
+    assert.ok(await pg.locator('#ttl').evaluate((el) => el.classList.contains('ending')));
     await pg.fill('#code', '10');
     await pg.click('#send');
     assert.ok(await pg.locator('#codeError').isVisible());

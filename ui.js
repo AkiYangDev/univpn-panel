@@ -121,6 +121,8 @@ function gateway(n, now) {
       note += '。' + (n.retry > now ? '最早 ' + clock(n.retry) + ' 重试' : '等待下轮巡检');
     if (n.since && note) note += '（首次异常 ' + historyTime(n.since, now) + '）';
   }
+  if (n.recheck && !n.busy && !n.hold && !n.otp)
+    note = (note || '等待复检') + ' · 约 ' + n.recheck + ' 秒后复检';
   const act = (a, t, c = '', label = '') =>
     '<button class="' +
     c +
@@ -410,9 +412,8 @@ function render(d) {
   if (idleView) paintIdle();
   const modal = $('otp');
   $('pendingCode').hidden = !otp;
+  updateCountdown(otp, d.clock);
   if (otp) {
-    $('pendingCode').textContent =
-      otp.name + ' 等待验证 · 剩余 ' + Math.max(0, otp.expiry - d.clock) + ' 秒　输入验证码';
     $('pendingCode').onclick = () => promptCode(otp);
   }
   const current = nodes.find(
@@ -420,14 +421,46 @@ function render(d) {
   );
   if (modal.open && !current) modal.close();
   if (!modal.open && otp && hiddenOTP !== otp.id + '-' + otp.expiry) promptCode(otp);
-  if (current) $('ttl').textContent = '剩余 ' + Math.max(0, current.expiry - d.clock) + ' 秒';
+}
+let challenge, countdown;
+const baseTitle = document.title;
+function tickCode() {
+  if (!challenge) return;
+  const { name, until } = challenge;
+  const left = Math.max(0, Math.ceil((until - Date.now()) / 1000));
+  const msg = left ? '剩余 ' + left + ' 秒' : '本次验证已超时';
+  $('pendingCode').textContent = name + ' 等待验证 · ' + msg + (left ? '　输入验证码' : '');
+  $('pendingCode').disabled = !left;
+  $('ttl').textContent = msg;
+  $('ttl').classList.toggle('ending', left <= 20);
+  $('send').disabled = !left;
+  document.title = name + ' · ' + msg + ' · ' + baseTitle;
+  if (!left) clearInterval(countdown);
+}
+function updateCountdown(n, clock) {
+  clearInterval(countdown);
+  if (!n) {
+    challenge = null;
+    document.title = baseTitle;
+    $('send').disabled = false;
+    return;
+  }
+  const key = n.id + '-' + n.expiry;
+  const until = Date.now() + (n.expiry - clock) * 1000;
+  challenge = {
+    key,
+    name: n.name,
+    until: challenge?.key === key ? Math.min(challenge.until, until) : until,
+  };
+  countdown = setInterval(tickCode, 1000);
+  tickCode();
 }
 function promptCode(n) {
   $('otp').dataset.target = n.id;
   $('otp').dataset.expiry = n.expiry;
   $('code').value = '';
   $('otp-title').textContent = n.name + ' 二次验证';
-  $('ttl').textContent = '请在本次验证窗口内提交';
+  tickCode();
   $('codeError').hidden = true;
   $('notice').close();
   $('otp').showModal();
@@ -507,6 +540,7 @@ async function refresh() {
     for (const id of ['connections', 'inventory', 'history', 'scan']) $(id).inert = false;
   } catch (e) {
     if (stopped) return;
+    updateCountdown(null);
     $('pendingCode').hidden = true;
     if ($('otp').open) $('otp').close();
     for (const id of ['connections', 'inventory', 'history', 'scan']) $(id).inert = true;
@@ -1091,7 +1125,7 @@ async function statusTick() {
   await refresh();
   nextState = setTimeout(
     statusTick,
-    latest?.nodes.some((n) => n.busy || n.otp) || latest?.scanning ? 1800 : 8000,
+    latest?.nodes.some((n) => n.busy || n.otp || n.recheck) || latest?.scanning ? 1800 : 8000,
   );
 }
 document.addEventListener('visibilitychange', () => {
@@ -1123,6 +1157,7 @@ $('stop').onclick = async () => {
     const result = await api('stop');
     if (!result.ok) return toast(result.message);
     stopped = true;
+    updateCountdown(null);
     clearTimeout(timer);
     clearTimeout(nextState);
     sessionStorage.removeItem('access');

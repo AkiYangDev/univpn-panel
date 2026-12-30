@@ -52,6 +52,9 @@ requests = set()
 now = time.time
 token = secrets.token_urlsafe(32)
 interval = 60
+checks = {}
+quiet_until = 0
+shared = False
 
 
 def load(name, default):
@@ -274,15 +277,20 @@ def eligible(n, stamp):
     )
 
 
-def observe(i, phase, link, vals, users, scheduled):
+def observe(i, phase, link, vals, users, scheduled, blocked=False):
     n = state[i]
     if n["busy"] or n["otp"]:
         return
     stamp = int(now())
     r = policy(i)
     good = sum(bool(v and v > 0) for v in vals)
-    if n["phase"] != phase:
-        log(i, phase + " · " + str(good) + "/" + str(len(vals)))
+    missing = tuple(j for j, v in enumerate(vals) if not v or v < 0)
+    if n["phase"] != phase or (good and missing and n.get("missing") != missing):
+        suffix = ""
+        if good and missing:
+            suffix = " · 未响应或跳过 " + "、".join(ALIAS[i][j] for j in missing)
+        log(i, phase + " · " + str(good) + "/" + str(len(vals)) + suffix)
+    n["missing"] = missing
     n.update(
         phase=phase,
         link=link,
@@ -307,7 +315,16 @@ def observe(i, phase, link, vals, users, scheduled):
         n["msg"] = "请检查 VPN 网卡与内网路由，已跳过不匹配的目标"
     if kind(i) == "official" and good and None in vals:
         n["msg"] = "部分主机未走 VPN 路由，已跳过检测"
-    if not scheduled or not n["auto"] or n["fail"] < 3:
+    if not good and not r["hold"]:
+        if blocked:
+            n["msg"] = (
+                "多个环境同时异常，保留现有连接"
+                if shared
+                else "网络变化或网关未就绪，暂缓自动登录"
+            )
+        elif i in checks and checks[i]:
+            n["msg"] = "正在复检，暂时保留连接"
+    if blocked or not scheduled or not n["auto"] or n["fail"] < 3:
         return
     # Never disconnect an official session or a proxy with live clients.
     problem = ""
@@ -333,19 +350,97 @@ def observe(i, phase, link, vals, users, scheduled):
         start(i, True)
 
 
+def gateway_status(i):
+    try:
+        if not cfg.best(GATES[i][0]):
+            return "无网关路由"
+        with socket.create_connection(GATES[i], timeout=2):
+            return "网关端口可达"
+    except OSError:
+        return "网关端口未响应"
+
+
+def path_detail(i, links, result):
+    _, linked, values, users = result
+    if kind(i) == "official":
+        info = "UniVPN 已连接" if linked else "未发现 UniVPN 网关连接"
+        if linked:
+            info += f"，路由匹配 {sum(v is not None for v in values)}/{len(values)}"
+    else:
+        pid = owner(i, links)
+        ok, detail = clients.ownership(GROUPS[i], pid)
+        info = f"端口 {SOCKS[i]} · {detail}"
+        if ok:
+            info += f"，活动连接 {users}"
+            if pid in bound(i, links):
+                info += "，网关 TCP 已建立"
+    return info
+
+
+def plan_check(i, down, t):
+    if not down:
+        checks.pop(i, None)
+    elif i not in checks:
+        checks[i] = [t + 6, t + 21]
+
+
+def due_checks(t):
+    ready = set()
+    for i, times in checks.items():
+        if times and times[0] <= t:
+            ready.add(i)
+            checks[i] = [x for x in times if x > t]
+    return ready
+
+
+def wifi_evidence():
+    # Only correlate a recent disconnect event. Do not retain SSIDs or event contents.
+    try:
+        import win32evtlog as evt
+
+        query = evt.EvtQuery(
+            "Microsoft-Windows-WLAN-AutoConfig/Operational",
+            evt.EvtQueryChannelPath | evt.EvtQueryReverseDirection,
+            "*[System[EventID=8003 and TimeCreated[timediff(@SystemTime) <= 90000]]]",
+        )
+        return bool(evt.EvtNext(query, 1, 300))
+    except Exception:
+        return False
+
+
+def network_guard(failed, paths, t):
+    global quiet_until, shared
+    simultaneous = len(failed) >= 2
+    if simultaneous and not shared:
+        quiet_until = max(quiet_until, t + 30)
+        if wifi_evidence():
+            log(-1, "Windows 在最近 90 秒内记录过 Wi-Fi 断开（WLAN 8003）")
+        log(
+            -1,
+            "多个环境同时不可达 · 保留连接，优先复检网络 · "
+            + "、".join(NAMES[i] for i in sorted(failed)),
+        )
+    if shared and not simultaneous:
+        log(-1, "多环境同时不可达已解除，按单个环境继续检查")
+    shared = simultaneous
+    return {i for i in failed if t < quiet_until or paths.get(i) != "网关端口可达"}
+
+
 def scan(ids=IDS, scheduled=True):
     global scanning
     with lock:
         if scanning:
             return
         scanning = True
+        ids = [i for i in ids if not state[i]["busy"] and not state[i]["otp"]]
     try:
         links = tcp()
+        results = {}
         with ThreadPoolExecutor(16) as pool, ThreadPoolExecutor(3) as group:
             jobs = {i: group.submit(check, i, links, pool) for i in ids}
             for i, job in jobs.items():
                 try:
-                    phase, link, vals, users = job.result()
+                    results[i] = job.result()
                 except Exception as e:
                     with lock:
                         n = state[i]
@@ -353,14 +448,38 @@ def scan(ids=IDS, scheduled=True):
                             continue
                         if n["phase"] != "检测异常":
                             log(i, "检测异常 · " + type(e).__name__)
+                        checks.pop(i, None)
                         n.update(phase="检测异常", at=int(now()), fail=0, link=False)
                         for j, h in enumerate(n["hosts"]):
                             inventory.invalidate((i, j))
                             h["ms"] = None
-                    continue
-                with lock:
-                    observe(i, phase, link, vals, users, scheduled)
+            failed = {
+                i for i, r in results.items() if not any(v and v > 0 for v in r[2])
+            }
+            jobs = {i: group.submit(gateway_status, i) for i in failed}
+            paths = {i: job.result() for i, job in jobs.items()}
+            details = {
+                i: path_detail(i, links, results[i]) + " · " + paths[i] for i in failed
+            }
         with lock:
+            t = time.monotonic()
+            # A manual check of one group cannot clear a shared failure.
+            down = failed | {
+                i for i in checks if i not in results and not state[i]["busy"]
+            }
+            blocked = network_guard(down, paths, t)
+            for i, result in results.items():
+                n = state[i]
+                if n["busy"] or n["otp"]:
+                    continue
+                if shared and i in failed and result[1]:
+                    blocked.add(i)
+                plan_check(i, i in failed, t)
+                detail = details.get(i, "")
+                if detail and detail != n.get("detail"):
+                    log(i, detail)
+                n["detail"] = detail
+                observe(i, *result, scheduled, blocked=i in blocked)
             persist()
     finally:
         with lock:
@@ -386,7 +505,7 @@ class RetryLater(RuntimeError):
     pass
 
 
-def clear_stale(i):
+def clear_stale(i, auto=False):
     links = tcp()
     pid = owner(i, links)
     if not pid:
@@ -394,7 +513,8 @@ def clear_stale(i):
             raise RetryLater("已有网关连接，等待代理就绪")
         return
     if not owned(i, pid):
-        raise RuntimeError("端口由其他程序占用")
+        reason = f"无法确认端口 {SOCKS[i]} 的监听进程 PID {pid} 归属"
+        raise RuntimeError(reason + "，保留现有进程")
     p = psutil.Process(pid)
     if active(i, links):
         raise RetryLater("仍有活动连接，暂不重连")
@@ -405,6 +525,15 @@ def clear_stale(i):
     links = tcp()
     if owner(i, links) != pid or active(i, links) or not owned(i, pid):
         raise RetryLater("连接状态变化，已保留原会话")
+    if auto and (
+        gateway_status(i) != "网关端口可达"
+        or stop_requested.is_set()
+        or time.monotonic() < quiet_until
+    ):
+        raise RetryLater("本机网络不稳定，保留代理")
+    links = tcp()
+    if owner(i, links) != pid or active(i, links) or not owned(i, pid):
+        raise RetryLater("代理仍在使用或归属变化，已保留")
     p.terminate()
     p.wait(5)
     time.sleep(1)
@@ -453,6 +582,26 @@ def before_login(i, auto):
         persist()
 
 
+def wait_for_code(i, p):
+    expiry = state[i]["expiry"]
+    # Remind locally about this one challenge. No additional gateway requests.
+    thresholds = [100, 60, 20]
+    try:
+        while p.poll() is None:
+            with lock:
+                remaining = expiry - int(now())
+                if remaining <= 0 or not state[i]["otp"] or pending.get(i) is not p:
+                    return
+                if thresholds and remaining <= thresholds[0]:
+                    while thresholds and remaining <= thresholds[0]:
+                        thresholds.pop(0)
+                    if not tray.otp_notice(NAMES[i], remaining):
+                        notify(i, "otp", f" · 剩余 {remaining} 秒")
+            time.sleep(0.25)
+    finally:
+        tray.clear_notice()
+
+
 def connect(i, auto=False):
     if cfg.digest(cfg.groups()) != REVISION:
         raise RetryLater("配置已更新，等待重新加载")
@@ -463,6 +612,8 @@ def connect(i, auto=False):
             pass
     except OSError:
         return "network", "网关暂不可达"
+    if auto and (stop_requested.is_set() or time.monotonic() < quiet_until):
+        raise RetryLater("本机网络刚变化，稍后复检")
     if kind(i) == "official":
         if bound(i, tcp()):
             raise RetryLater("网关已恢复，保留 UniVPN")
@@ -476,7 +627,11 @@ def connect(i, auto=False):
                 return "verify", "网关已连接，正在验证 SSH"
         return "hold", OFFICIAL.get(result, "请在 UniVPN 检查登录状态")
     clients.credentials(GROUPS[i])
-    clear_stale(i)
+    if auto and time.monotonic() < quiet_until:
+        raise RetryLater("本机网络刚变化，稍后复检")
+    clear_stale(i, auto)
+    if auto and (stop_requested.is_set() or time.monotonic() < quiet_until):
+        raise RetryLater("网络状态已改变，稍后复检")
     before_login(i, auto)
     try:
         p = clients.spawn(GROUPS[i])
@@ -490,7 +645,8 @@ def connect(i, auto=False):
     deadline = now() + 35
     while now() < deadline:
         if p.poll() is not None:
-            return "hold", "登录已结束，请检查认证后重试"
+            stage = "验证码提交后" if sent else "等待网关认证时"
+            return "hold", f"{stage}客户端退出（退出码 {p.returncode}），请检查认证"
         if kind(i) != "uvpn" or ready.is_set():
             pid = owner(i, tcp())
             if pid == p.pid and owned(i, pid):
@@ -504,15 +660,14 @@ def connect(i, auto=False):
                 health.count(policy(i), int(now()), "otp")
                 persist()
                 log(i, "等待二次验证")
-            notify(i)
-            while p.poll() is None and now() < state[i]["expiry"] and state[i]["otp"]:
-                time.sleep(0.25)
+            wait_for_code(i, p)
             with lock:
                 pending.pop(i, None)
                 if state[i]["otp"]:
-                    if p.poll() is None:
-                        p.terminate()
-                    return "hold", "验证码等待已结束，请手动恢复连接"
+                    if p.poll() is not None:
+                        return "hold", "等待验证码时客户端已退出，请核对网关后手动恢复"
+                    p.terminate()
+                    return "hold", "验证码已超时，点「恢复连接」重新申请"
             sent = True
             deadline = now() + 25
         time.sleep(0.6)
@@ -531,8 +686,11 @@ def submit(i, code):
             or now() >= state[i]["expiry"]
         ):
             return False
-        pending[i].stdin.write((code + "\n").encode())
-        pending[i].stdin.close()
+        try:
+            pending[i].stdin.write((code + "\n").encode())
+            pending[i].stdin.close()
+        except OSError:
+            return False
         state[i].update(otp=False, msg="验证码已提交")
         return True
 
@@ -560,6 +718,7 @@ def recover(i, auto=False):
             r["alert"] = msg
             notify(i, "attention")
         elif result == "verify":
+            checks.pop(i, None)
             # An open port is not proof of SSH. No repeated SMS if probes fail.
             r["starts"] = (r.get("starts", []) + [stamp])[-2:]
             if kind(i) == "unispoke":
@@ -587,7 +746,11 @@ def start(i, auto=False):
         n = state[i]
         if stop_requested.is_set():
             return False
-        if auto and not eligible(n, now()):
+        if auto and (
+            time.monotonic() < quiet_until
+            or any(x["busy"] for x in state)
+            or not eligible(n, now())
+        ):
             return False
         if (
             n["busy"]
@@ -625,6 +788,9 @@ def snapshot():
         dict(
             n,
             hosts=[dict(h, ssh=aliases.get((i, j))) for j, h in enumerate(n["hosts"])],
+            recheck=max(0, int(checks[i][0] - time.monotonic() + 0.99))
+            if checks.get(i)
+            else 0,
             threshold=alerts.get(keys[i], {}).get("threshold", 0),
             watch=alerts.get(keys[i]),
             stats=health.summary(policy(i), stamp),
@@ -651,7 +817,15 @@ def network_signature():
 
 
 def network_changed():
+    global quiet_until
     with lock:
+        t = time.monotonic()
+        if t >= quiet_until:
+            log(-1, "网络接口或出口变化，或系统刚唤醒 · 立即复检，30 秒内不自动登录")
+        quiet_until = t + 30
+        for i in IDS:
+            if i in checks:
+                checks[i] = [t + 6, t + 21]
         requests.update(IDS)
         wake.set()
 
@@ -671,6 +845,7 @@ def diagnose(i):
         recent = now() - n["at"] < 120
         values = [h["ms"] for h in n["hosts"]]
     active_path = False
+    pid = None
     if kind(i) == "official":
         if any(owned(i, p) for p in bound(i, links)):
             allowed = safe_routes(i)
@@ -680,18 +855,27 @@ def diagnose(i):
     else:
         pid = owner(i, links)
         if pid and not owned(i, pid):
-            return "代理端口已被其他进程占用。请核对客户端和端口"
+            return (
+                "代理端口占用 · "
+                + clients.ownership(GROUPS[i], pid)[1]
+                + "，已保留现有进程。"
+            )
         if pid:
             active_path = True
     if active_path and recent:
         good = sum(bool(v and v > 0) for v in values)
         if good == len(values):
-            return "本轮所有服务器均返回了 SSH 标识，连接正常。"
+            info = (
+                clients.ownership(GROUPS[i], pid)[1] + "。 "
+                if kind(i) != "official"
+                else ""
+            )
+            return info + "本轮所有服务器均返回了 SSH 标识，连接正常。"
         if good:
             return f"同组已有 {good} 台可达。优先检查其余机器的 22 端口、访问权限和 SSH 服务。"
     if active_path and kind(i) == "official":
         return "网关和路由正常。请检查内网访问权限和 SSH 服务。"
-    if active_path and owner(i, links) in bound(i, links):
+    if pid and pid in bound(i, links):
         return "代理与网关已有连接，但整组未收到 SSH 响应。请检查代理允许列表和内网访问权限。"
     try:
         with socket.create_connection(GATES[i], timeout=3):
@@ -745,10 +929,7 @@ def background(stop):
                     if inventory.busy:
                         break
                     rows = inventory.view(state, "poll", i)["rows"]
-                    if any(
-                        r["id"] == i and r.get("error") in BLOCKED
-                        for r in rows
-                    ):
+                    if any(r["id"] == i and r.get("error") in BLOCKED for r in rows):
                         del alerts[key]
                         save("alerts.json", alerts)
                         log(i, "SSH 认证或主机密钥异常，已停止空闲提醒")
@@ -781,19 +962,24 @@ def services(stop):
 
 def loop():
     due = 0
-    while True:
+    while not stop_requested.is_set():
         with lock:
             wake.clear()
-            scheduled = time.monotonic() >= due
-            targets = sorted(requests) if requests and not scheduled else list(IDS)
+            t = time.monotonic()
+            scheduled = t >= due
+            quick = due_checks(t)
+            targets = list(IDS) if scheduled else sorted(requests | quick)
             requests.clear()
             if scheduled:
-                due = time.monotonic() + interval
+                due = t + interval
         try:
-            scan(targets, scheduled)
+            if targets:
+                scan(targets, scheduled)
         except Exception as e:
             log(-1, "检查失败 · " + type(e).__name__)
-        wake.wait(max(0, due - time.monotonic()))
+        with lock:
+            deadline = min([due] + [v[0] for v in checks.values() if v])
+        wake.wait(max(0, deadline - time.monotonic()))
 
 
 def api(action, body):
@@ -840,6 +1026,9 @@ def api(action, body):
         return
     if action == "diagnose":
         text = diagnose(i)
+        with lock:
+            if state[i].get("detail"):
+                text += "\n最近一次异常检测 · " + state[i]["detail"]
         try:
             extra = coexist.report(GROUPS[i], set(SOCKS))
         except Exception:

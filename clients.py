@@ -34,21 +34,57 @@ def ownership_path(g):
     )
 
 
-def owned(g, pid):
+def ownership(g, pid):
     if not pid:
-        return False
+        return False, "本地代理未监听"
     try:
         p = psutil.Process(pid)
         if g["kind"] == "official":
-            return p.name().lower() == "univpncs.exe"
+            return (
+                (True, "UniVPN")
+                if p.name().lower() == "univpncs.exe"
+                else (False, "非 UniVPN 客户端")
+            )
         import json
 
+        if Path(p.exe()) != client(g):
+            return False, f"端口由其他程序占用（PID {pid}）"
         record = json.loads(ownership_path(g).read_text("utf8"))
-        return record == [pid, p.create_time(), cfg.tunnel_key(g)] and Path(
-            p.exe()
-        ) == client(g)
-    except (psutil.Error, RuntimeError, OSError, ValueError):
-        return False
+        if (
+            not isinstance(record, list)
+            or len(record) != 3
+            or type(record[0]) is not int
+            or record[0] <= 0
+        ):
+            return False, "代理启动记录无效"
+        owner, created, profile = record
+        if profile != cfg.tunnel_key(g):
+            return False, "现有代理与当前网关配置不一致"
+        if owner == pid:
+            if p.create_time() != created:
+                return False, "监听进程启动时间不匹配"
+            return True, f"本机代理 PID {pid}"
+        return False, f"代理 PID 与启动记录不符（监听 {pid}，记录 {owner}）"
+    except psutil.NoSuchProcess:
+        return False, "代理已退出"
+    except (psutil.AccessDenied, PermissionError):
+        return False, "无权核对代理进程"
+    except FileNotFoundError:
+        return False, "找不到原代理启动记录"
+    except (
+        psutil.Error,
+        RuntimeError,
+        OSError,
+        ValueError,
+        TypeError,
+        IndexError,
+        KeyError,
+    ):
+        return False, "代理进程或启动记录无法核对"
+
+
+def owned(g, pid):
+    return ownership(g, pid)[0]
 
 
 def spawn(g):
